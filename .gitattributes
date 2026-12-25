@@ -1,0 +1,3 @@
+# CobaltC is not known to GitHub Linguist; show no language rather than a wrong one
+*.cb linguist-detectable=false
+*.sh linguist-detectable=false

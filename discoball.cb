@@ -1,0 +1,2724 @@
+// discoball.cb -- a mirror ball in a disco, full screen. Lamps shine on
+// a turning ball of some two thousand small flat mirrors, and each
+// mirror throws its own spot of light, which slides over the walls, the
+// ceiling, the dance floor and the people on it. There are moving
+// lights and lasers in the haze, a floor of coloured squares that
+// changes with the beat, neon, a desk with somebody at it, and a crowd
+// that dances. The camera walks about among it all. It has no sound:
+// put on your own, at 120 beats a minute.
+//
+// The spots are not painted on. For each picture the card follows every
+// lamp's light to every mirror, flat as it is and hung a little crooked,
+// and from there to the wall it meets, and keeps what falls where in a
+// map, which lights everything else. The ball itself shows the room, a
+// flat piece of it in each mirror.
+//
+// The graphics card does the work, through OpenGL shaders. The room is
+// drawn by following lines of sight, and the dancers' bodies are worked
+// out from the beat alone: no figure is stored. The processor, in
+// CobaltC, sends the mirrors' directions once and then, for each
+// picture, the time, the camera and where the lights point.
+//
+// Nothing here flashes over the whole picture: the brightness of the
+// room swells and sinks with the beat, twice a second at most, and
+// there is no strobe light.
+//
+// If the card cannot keep up, the program notices and makes a smaller
+// picture and stretches it.
+//
+//     cobc -o discoball discoball.cb     (needs SDL2's and OpenGL's
+//                                         libraries, and a card with OpenGL 3.3)
+//     ./discoball                 full screen
+//     ./discoball window          in a window of 1280 by 720
+//     ./discoball shot 20 a.ppm   the picture 20 seconds in, 1920 by
+//                                 1080, saved with no window shown
+//     ./discoball film 60         a minute of it, as pictures for film.sh
+//     ./discoball check           the card's work checked and timed
+//
+//     space        the next way of lighting the room
+//     c            the camera goes to its next place
+//     f            full screen or window
+//     p            pause
+//     esc, q       leave
+
+import std;
+
+// The libraries, by the paths Debian and Ubuntu give them. libGL here
+// is the dispatcher (libglvnd) that passes each call to the driver of
+// whichever card is in use.
+extern "/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0";
+extern "/usr/lib/x86_64-linux-gnu/libGL.so.1";
+
+unsafe extern fn isatty(i32 file) : i32;
+unsafe extern fn SDL_Init(u32 flags) : i32;
+unsafe extern fn SDL_Quit();
+unsafe extern fn SDL_GetError() : rawptr<u8>;
+unsafe extern fn SDL_CreateWindow(rawptr<u8> title, i32 x, i32 y, i32 w, i32 h, u32 flags) : rawptr<u8>;
+unsafe extern fn SDL_DestroyWindow(rawptr<u8> window);
+unsafe extern fn SDL_SetWindowFullscreen(rawptr<u8> window, u32 flags) : i32;
+unsafe extern fn SDL_ShowCursor(i32 shown) : i32;
+unsafe extern fn SDL_PollEvent(rawptr<u8> event) : i32;
+unsafe extern fn SDL_GL_SetAttribute(i32 which, i32 value) : i32;
+unsafe extern fn SDL_GL_CreateContext(rawptr<u8> window) : rawptr<u8>;
+unsafe extern fn SDL_GL_DeleteContext(rawptr<u8> context);
+unsafe extern fn SDL_GL_SetSwapInterval(i32 interval) : i32;
+unsafe extern fn SDL_GL_SwapWindow(rawptr<u8> window);
+unsafe extern fn SDL_GL_GetDrawableSize(rawptr<u8> window, rawptr<i32> w, rawptr<i32> h);
+
+// OpenGL. Names of things on the card (shaders, buffers, textures) are
+// small numbers the card gives out.
+unsafe extern fn glGetError() : u32;
+unsafe extern fn glGetString(u32 which) : rawptr<u8>;
+unsafe extern fn glCreateShader(u32 kind) : u32;
+unsafe extern fn glShaderSource(u32 shader, i32 count, rawptr<rawptr<u8>> texts, rawptr<i32> lengths);
+unsafe extern fn glCompileShader(u32 shader);
+unsafe extern fn glGetShaderiv(u32 shader, u32 which, rawptr<i32> out);
+unsafe extern fn glGetShaderInfoLog(u32 shader, i32 room, rawptr<i32> length, rawptr<u8> out);
+unsafe extern fn glCreateProgram() : u32;
+unsafe extern fn glAttachShader(u32 program, u32 shader);
+unsafe extern fn glLinkProgram(u32 program);
+unsafe extern fn glGetProgramiv(u32 program, u32 which, rawptr<i32> out);
+unsafe extern fn glGetProgramInfoLog(u32 program, i32 room, rawptr<i32> length, rawptr<u8> out);
+unsafe extern fn glUseProgram(u32 program);
+unsafe extern fn glGetUniformLocation(u32 program, rawptr<u8> name) : i32;
+unsafe extern fn glUniform1i(i32 at, i32 x);
+unsafe extern fn glUniform4fv(i32 at, i32 count, rawptr<f32> numbers);
+unsafe extern fn glUniform4f(i32 at, f32 x, f32 y, f32 z, f32 w);
+unsafe extern fn glGenVertexArrays(i32 n, rawptr<u32> out);
+unsafe extern fn glBindVertexArray(u32 list);
+unsafe extern fn glDrawArrays(u32 mode, i32 first, i32 count);
+unsafe extern fn glDrawArraysInstanced(u32 mode, i32 first, i32 count, i32 times);
+unsafe extern fn glEnable(u32 what);
+unsafe extern fn glDisable(u32 what);
+unsafe extern fn glDepthFunc(u32 rule);
+unsafe extern fn glDepthMask(u8 written);
+unsafe extern fn glBlendFunc(u32 source, u32 target);
+unsafe extern fn glGenTextures(i32 n, rawptr<u32> out);
+unsafe extern fn glDeleteTextures(i32 n, rawptr<u32> names);
+unsafe extern fn glBindTexture(u32 target, u32 texture);
+unsafe extern fn glActiveTexture(u32 unit);
+unsafe extern fn glTexImage2D(u32 target, i32 level, i32 inner, i32 w, i32 h, i32 border, u32 format, u32 kind, rawptr<u8> data);
+unsafe extern fn glTexParameteri(u32 target, u32 which, i32 value);
+unsafe extern fn glGenRenderbuffers(i32 n, rawptr<u32> out);
+unsafe extern fn glDeleteRenderbuffers(i32 n, rawptr<u32> names);
+unsafe extern fn glBindRenderbuffer(u32 target, u32 buffer);
+unsafe extern fn glRenderbufferStorageMultisample(u32 target, i32 samples, u32 inner, i32 w, i32 h);
+unsafe extern fn glFramebufferRenderbuffer(u32 target, u32 attachment, u32 kind, u32 buffer);
+unsafe extern fn glGenFramebuffers(i32 n, rawptr<u32> out);
+unsafe extern fn glDeleteFramebuffers(i32 n, rawptr<u32> names);
+unsafe extern fn glBindFramebuffer(u32 target, u32 framebuffer);
+unsafe extern fn glFramebufferTexture2D(u32 target, u32 attachment, u32 kind, u32 texture, i32 level);
+unsafe extern fn glCheckFramebufferStatus(u32 target) : u32;
+unsafe extern fn glBlitFramebuffer(i32 x0, i32 y0, i32 x1, i32 y1, i32 u0, i32 v0, i32 u1, i32 v1, u32 mask, u32 filter);
+unsafe extern fn glViewport(i32 x, i32 y, i32 w, i32 h);
+unsafe extern fn glClear(u32 mask);
+unsafe extern fn glReadPixels(i32 x, i32 y, i32 w, i32 h, u32 format, u32 kind, rawptr<u8> out);
+unsafe extern fn glFenceSync(u32 condition, u32 flags) : rawptr<u8>;
+unsafe extern fn glClientWaitSync(rawptr<u8> fence, u32 flags, u64 nanoseconds) : u32;
+unsafe extern fn glDeleteSync(rawptr<u8> fence);
+
+const u32 SDL_INIT_VIDEO = 0x20;
+const i32 SDL_WINDOWPOS_CENTERED = 0x2FFF0000;
+const u32 SDL_WINDOW_OPENGL = 2;
+const u32 SDL_WINDOW_HIDDEN = 8;
+const u32 SDL_WINDOW_FULLSCREEN_DESKTOP = 0x1001;
+const i32 SDL_GL_DOUBLEBUFFER = 5;
+const i32 SDL_GL_CONTEXT_MAJOR_VERSION = 17;
+const i32 SDL_GL_CONTEXT_MINOR_VERSION = 18;
+const i32 SDL_GL_CONTEXT_PROFILE_MASK = 21;
+const i32 SDL_GL_CONTEXT_PROFILE_CORE = 1;
+const u32 SDL_QUIT = 0x100;
+const u32 SDL_KEYDOWN = 0x300;
+const usize EVENT_BYTES = 64;       // SDL_Event is 56
+
+const i32 KEY_C = 99;
+const i32 KEY_ESC = 27;
+const i32 KEY_SPACE = 32;
+const i32 KEY_F = 102;
+const i32 KEY_P = 112;
+const i32 KEY_Q = 113;
+
+const u32 GL_POINTS = 0;
+const u32 GL_LINES = 1;
+const u32 GL_TRIANGLES = 4;
+const u32 GL_ONE = 1;
+const u32 GL_SRC_ALPHA = 0x0302;
+const u32 GL_ONE_MINUS_SRC_ALPHA = 0x0303;
+const u32 GL_LINE_SMOOTH = 0x0B20;
+const u32 GL_ALWAYS = 0x0207;
+const u32 GL_LESS = 0x0201;
+const u32 GL_DEPTH_TEST = 0x0B71;
+const u32 GL_BLEND = 0x0BE2;
+const u32 GL_TEXTURE_2D = 0x0DE1;
+const u32 GL_UNSIGNED_BYTE = 0x1401;
+const u32 GL_FLOAT = 0x1406;
+const u32 GL_RGBA = 0x1908;
+const u32 GL_RENDERER = 0x1F01;
+const u32 GL_VERSION = 0x1F02;
+const u32 GL_NEAREST = 0x2600;
+const u32 GL_LINEAR = 0x2601;
+const u32 GL_TEXTURE_MAG_FILTER = 0x2800;
+const u32 GL_TEXTURE_MIN_FILTER = 0x2801;
+const u32 GL_TEXTURE_WRAP_S = 0x2802;
+const u32 GL_TEXTURE_WRAP_T = 0x2803;
+const u32 GL_DEPTH_BUFFER_BIT = 0x100;
+const u32 GL_COLOR_BUFFER_BIT = 0x4000;
+const u32 GL_RGBA8 = 0x8058;
+const u32 GL_CLAMP_TO_EDGE = 0x812F;
+const u32 GL_DEPTH_COMPONENT24 = 0x81A6;
+const u32 GL_TEXTURE0 = 0x84C0;
+const u32 GL_PROGRAM_POINT_SIZE = 0x8642;
+const u32 GL_RGBA32F = 0x8814;
+const u32 GL_RGBA16F = 0x881A;
+const u32 GL_FRAGMENT_SHADER = 0x8B30;
+const u32 GL_VERTEX_SHADER = 0x8B31;
+const u32 GL_COMPILE_STATUS = 0x8B81;
+const u32 GL_LINK_STATUS = 0x8B82;
+const u32 GL_READ_FRAMEBUFFER = 0x8CA8;
+const u32 GL_DRAW_FRAMEBUFFER = 0x8CA9;
+const u32 GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
+const u32 GL_COLOR_ATTACHMENT0 = 0x8CE0;
+const u32 GL_DEPTH_ATTACHMENT = 0x8D00;
+const u32 GL_FRAMEBUFFER = 0x8D40;
+const u32 GL_RENDERBUFFER = 0x8D41;
+const u32 GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+const u32 GL_TIMEOUT_EXPIRED = 0x911B;
+const u32 GL_SYNC_FLUSH_COMMANDS_BIT = 1;
+
+const f64 PI = 3.141592653589793;
+const f64 BALL_Y = 4.35;                // the ball: how high, and its radius, as in the shaders
+const f64 BALL_R = 1.1;
+const usize ROWS = 40;                  // of mirrors, from pole to pole
+const usize ACROSS = 96;                // room for a row in the table of them
+const f64 ROOM_X = 9.0;                 // the room, from its middle to a wall, and its height
+const f64 ROOM_Y = 7.0;
+const usize PINS = 3;                   // lamps that shine on the ball
+const i32 MAP_W = 1536;                 // the map of the ball's light, as `chart` divides it
+const i32 MAP_H = 1368;
+const usize HEADS = 6;                  // moving lights
+const i32 PEOPLE = 36;                  // the last of them at the desk
+const usize PEOPLE_N = 36;
+const i32 BONES = 18;                   // limbs and such to a body, and corners to each
+const i32 CORNERS = 288;
+const f64 LOOK = 16.0;                  // seconds each way of lighting lasts
+const f64 STAY = 18.0;                  // and each place of the camera
+const f64 NEAR = 0.1;                   // what the camera sees, from and to
+const f64 FAR = 40.0;
+
+// --------------------------------------------------------------- the room
+//
+// In metres: the floor is y = 0 and the ball hangs over its middle.
+
+struct P3
+{
+    f64 x;
+    f64 y;
+    f64 z;
+}
+
+fn p3(f64 x, f64 y, f64 z) : P3
+{
+    P3 { .x = x, .y = y, .z = z }
+}
+
+fn plus(P3 a, P3 b) : P3
+{
+    p3(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+fn times(P3 a, f64 k) : P3
+{
+    p3(a.x * k, a.y * k, a.z * k)
+}
+
+fn minus(P3 a, P3 b) : P3
+{
+    p3(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+fn dot(P3 a, P3 b) : f64
+{
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn cross(P3 a, P3 b) : P3
+{
+    p3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+fn unit(P3 a) : P3
+{
+    times(a, 1.0 / sqrt(max(dot(a, a), 1.0e-18)))
+}
+
+fn middle() : P3
+{
+    p3(0.0, BALL_Y, 0.0)
+}
+
+// Numbers that look random and are the same every time.
+struct Dice
+{
+    u64 state;
+}
+
+fn Dice::roll(ref<Dice, exclusive> d) : f64
+{
+    d.state = d.state ^ (d.state << 13);
+    d.state = d.state ^ (d.state >> 7);
+    d.state = d.state ^ (d.state << 17);
+    to_float<f64>(d.state >> 11) / 9007199254740992.0
+}
+
+// How many mirrors are in a row: fewer toward the poles, so that all are
+// about square.
+fn mirrors_in(usize row) : usize
+{
+    f64 mid = ((to_float<f64>(row) + 0.5) / to_float<f64>(ROWS) - 0.5) * PI;
+    max(to_int<usize>(floor(2.0 * to_float<f64>(ROWS) * cos(mid))), 3)
+}
+
+// The ball's mirrors for the card: ACROSS places to a row, four numbers
+// to a place, which way the mirror faces before the ball turns and a
+// number of its own. The last place of a row says how many there are.
+// They are set by hand, so each is a little off true.
+fn mirrors_table() : Vec<f32>
+{
+    Dice dice = Dice { .state = 88172645463325252 };
+    Vec<f32> out = Vec::filled(ROWS * ACROSS * 4, 0.0);
+    foreach (row in 0..ROWS)
+    {
+        usize many = mirrors_in(row);
+        f64 mid = ((to_float<f64>(row) + 0.5) / to_float<f64>(ROWS) - 0.5) * PI;
+        foreach (col in 0..many)
+        {
+            f64 up = mid + 0.016 * (Dice::roll(&mut dice) - 0.5);
+            f64 round = (to_float<f64>(col) + 0.5) / to_float<f64>(many) * 2.0 * PI + 0.016 * (Dice::roll(&mut dice) - 0.5) / cos(mid);
+            usize at = (row * ACROSS + col) * 4;
+            out[at] = to_float<f32>(cos(up) * cos(round));
+            out[at + 1] = to_float<f32>(sin(up));
+            out[at + 2] = to_float<f32>(cos(up) * sin(round));
+            out[at + 3] = to_float<f32>(Dice::roll(&mut dice));
+        }
+        out[(row * ACROSS + ACROSS - 1) * 4] = to_float<f32>(to_float<f64>(many));
+    }
+    out
+}
+
+// How far the ball has turned after `t` seconds.
+fn turn_of(f64 t) : f64
+{
+    f64 turns = t * 0.030;
+    (turns - floor(turns)) * 2.0 * PI
+}
+
+// Which way a mirror faces when the ball has turned by `turned`.
+fn facing(slice<f32, shared> table, usize row, usize col, f64 turned) : P3
+{
+    usize at = (row * ACROSS + col) * 4;
+    f64 x = to_float<f64>(table[at]);
+    f64 z = to_float<f64>(table[at + 2]);
+    p3(x * cos(turned) - z * sin(turned), to_float<f64>(table[at + 1]), x * sin(turned) + z * cos(turned))
+}
+
+// Where light from `lamp` lands that a mirror facing `face` throws, or
+// None if the lamp is behind the mirror: spot_vertex, in CobaltC, for the middle
+// of a mirror.
+fn lands(P3 lamp, P3 face) : Option<P3>
+{
+    P3 from = plus(middle(), times(face, BALL_R));
+    P3 in_way = unit(minus(from, lamp));
+    if (dot(in_way, face) > -0.1) { return None; }
+    P3 ray = minus(in_way, times(face, 2.0 * dot(in_way, face)));
+    f64 x = ((if (ray.x > 0.0) { ROOM_X } else { 0.0 - ROOM_X }) - from.x) / nonzero(ray.x);
+    f64 y = ((if (ray.y > 0.0) { ROOM_Y } else { 0.0 }) - from.y) / nonzero(ray.y);
+    f64 z = ((if (ray.z > 0.0) { ROOM_X } else { 0.0 - ROOM_X }) - from.z) / nonzero(ray.z);
+    Some(plus(from, times(ray, min(x, min(y, z)))))
+}
+
+fn nonzero(f64 x) : f64
+{
+    if (abs(x) < 1.0e-9) { 1.0e-9 } else { x }
+}
+
+// Where somebody dances, but for some swaying about, as pose_fragment has
+// it; the last of them is at the desk.
+fn spot_of(usize who) : P3
+{
+    if (who + 1 == PEOPLE_N) { return p3(0.0, 0.18, -8.35); }
+    f64 r = 1.0 + 3.6 * sqrt((to_float<f64>(who) + 0.5) / to_float<f64>(PEOPLE_N));
+    f64 round = to_float<f64>(who) * 2.39996;
+    p3(r * cos(round), 0.0, r * sin(round))
+}
+
+// Everybody by number, whoever is nearest to `eye` first: drawn so,
+// what they hide need not be coloured.
+fn nearest_first(P3 eye) : array<f32, 36>
+{
+    array<usize, 36> who = [0; 36];
+    array<f64, 36> far = [0.0; 36];
+    foreach (i in 0..PEOPLE_N)
+    {
+        P3 to = minus(spot_of(i), eye);
+        f64 d = to.x * to.x + to.z * to.z;
+        usize at = i;
+        while (at > 0 && far[at - 1] > d)
+        {
+            far[at] = far[at - 1];
+            who[at] = who[at - 1];
+            at -= 1;
+        }
+        far[at] = d;
+        who[at] = i;
+    }
+    array<f32, 36> out = [0.0; 36];
+    foreach (i in 0..PEOPLE_N) { out[i] = to_float<f32>(to_float<f64>(who[i])); }
+    out
+}
+
+// ------------------------------------------------------------- the lights
+
+// Everything the shaders are told of the lights at one moment.
+struct Lights
+{
+    f64 t;
+    array<f64, 4> levels;       // lamps on the ball, moving lights, lasers, the floor
+    array<f32, 12> pin_at;
+    array<f32, 12> pin_of;
+    array<f32, 24> head_at;
+    array<f32, 24> head_to;
+    array<f32, 24> head_of;
+}
+
+const usize LOOKS = 6;
+
+// The ways of lighting the room, by those four levels.
+fn look(usize i) : array<f64, 4>
+{
+    array<array<f64, 4>, LOOKS> all = [[1.0, 0.0, 0.0, 0.10],       // the ball alone, in white
+                                       [1.0, 0.0, 0.0, 0.55],       // the ball in three colours
+                                       [0.75, 0.85, 0.0, 1.0],      // everything
+                                       [0.55, 0.0, 1.0, 0.16],      // lasers
+                                       [1.0, 0.65, 0.0, 0.45],      // gold and rose, the lights on the ball
+                                       [0.75, 0.75, 0.55, 0.85]];   // everything and lasers
+    all[i % LOOKS]
+}
+
+fn hue(f64 h) : P3
+{
+    p3(hue_part(h), hue_part(h + 2.0 / 3.0), hue_part(h + 1.0 / 3.0))
+}
+
+fn hue_part(f64 h) : f64
+{
+    clamp(abs((h - floor(h)) * 6.0 - 3.0) - 1.0, 0.0, 1.0)
+}
+
+fn mixed(P3 a, P3 b, f64 k) : P3
+{
+    plus(times(a, 1.0 - k), times(b, k))
+}
+
+// The colour of a lamp on the ball in one of the ways.
+fn pin_colour(usize way, usize pin, f64 t) : P3
+{
+    if (way == 0) { return if (pin % 2 == 0) { p3(1.0, 0.93, 0.80) } else { p3(0.80, 0.90, 1.0) }; }
+    if (way == 4) { return if (pin % 2 == 0) { p3(1.0, 0.62, 0.20) } else { p3(1.0, 0.25, 0.45) }; }
+    mixed(hue(to_float<f64>(pin) * 0.3333 + t * 0.02), p3(1.0, 1.0, 1.0), 0.12)
+}
+
+fn put(ref<array<f32, 24>, exclusive> a, usize i, P3 v)
+{
+    a[i * 4] = to_float<f32>(v.x);
+    a[i * 4 + 1] = to_float<f32>(v.y);
+    a[i * 4 + 2] = to_float<f32>(v.z);
+}
+
+fn pin_place(usize i) : P3
+{
+    array<P3, PINS> all = [p3(8.0, 5.9, 3.4), p3(-6.8, 5.4, 6.6), p3(-3.0, 6.1, -8.2)];
+    all[i]
+}
+
+// The lights `t` seconds in, `show` seconds into the round of ways,
+// each melting into the next over its last two seconds and a half.
+fn Lights::at(f64 t, f64 show) : Lights
+{
+    f64 round = floor(show / LOOK);
+    usize way = to_int<usize>(round - floor(round / to_float<f64>(LOOKS)) * to_float<f64>(LOOKS));
+    f64 into = show - round * LOOK;
+    f64 melt = clamp((into - LOOK + 2.5) / 2.5, 0.0, 1.0);
+    melt = melt * melt * (3.0 - 2.0 * melt);
+    array<f64, 4> a = look(way);
+    array<f64, 4> b = look(way + 1);
+    Lights l = Lights { .t = t, .levels = [0.0; 4], .pin_at = [0.0; 12], .pin_of = [0.0; 12], .head_at = [0.0; 24], .head_to = [0.0; 24], .head_of = [0.0; 24] };
+    foreach (i in 0..4: usize) { l.levels[i] = a[i] * (1.0 - melt) + b[i] * melt; }
+    foreach (i in 0..PINS)
+    {
+        P3 at = pin_place(i);
+        P3 c = times(mixed(pin_colour(way, i, t), pin_colour((way + 1) % LOOKS, i, t), melt), l.levels[0]);
+        array<f64, 3> x = [at.x, at.y, at.z];
+        array<f64, 3> y = [c.x, c.y, c.z];
+        foreach (k in 0..3: usize)
+        {
+            l.pin_at[i * 4 + k] = to_float<f32>(x[k]);
+            l.pin_of[i * 4 + k] = to_float<f32>(y[k]);
+        }
+    }
+    // The moving lights hang three to a side. They sweep the floor each
+    // its own way, or together, or all rise to the ball.
+    f64 beat = t * 2.0;
+    f64 together = 0.5 + 0.5 * sin(beat * PI / 32.0);
+    f64 to_ball = if (way == 4) { 1.0 - melt } else if (way == 3) { melt } else { 0.0 };
+    foreach (i in 0..HEADS)
+    {
+        f64 side = if (i < 3) { -1.0 } else { 1.0 };
+        f64 k = to_float<f64>(i % 3) - 1.0;
+        P3 from = p3(side * 5.6, 6.75, k * 5.2);
+        f64 own = to_float<f64>(i) * 1.7;
+        P3 alone = p3(5.5 * sin(t * 0.62 + own), 0.0, 5.5 * cos(t * 0.47 + own * 1.3));
+        P3 in_step = p3(side * 3.6 * sin(beat * PI / 8.0), 0.0, k * 4.0 + 1.6 * cos(beat * PI / 8.0));
+        P3 aim = mixed(alone, in_step, together);
+        aim = mixed(aim, plus(middle(), p3(0.0, 0.3 * k, 0.9 * k)), to_ball);
+        put(&mut l.head_at, i, from);
+        put(&mut l.head_to, i, unit(minus(aim, from)));
+        P3 c = hue(floor(beat / 8.0) * 0.19 + to_float<f64>(i % 3) * 0.33 + (if (side > 0.0) { 0.12 } else { 0.0 }));
+        c = mixed(c, p3(1.0, 0.62, 0.35), 0.10 + 0.6 * to_ball);
+        put(&mut l.head_of, i, times(c, l.levels[1] * (0.75 + 0.25 * cos(beat * PI))));
+    }
+    l
+}
+
+// -------------------------------------------------------------- the camera
+
+struct Camera
+{
+    P3 eye;
+    P3 right;
+    P3 up;
+    P3 ahead;
+    f64 across;         // how much the lens enlarges
+    f64 down;
+}
+
+// The camera's places: how far from the middle, how high, how high it
+// looks, how much its lens enlarges.
+const usize PLACES = 5;
+
+fn place(usize i) : array<f64, 4>
+{
+    array<array<f64, 4>, PLACES> all = [[7.4, 1.75, 3.05, 1.55],    // the whole room
+                                        [5.0, 2.30, 4.10, 2.05],    // the ball
+                                        [6.8, 3.60, 1.90, 1.45],    // the floor, from above the heads
+                                        [5.6, 1.25, 3.10, 1.40],    // from among the dancers
+                                        [3.9, 2.70, 4.30, 1.75]];   // close to the ball
+    all[i % PLACES]
+}
+
+// Where the camera is: it goes round without stopping, by `t`, and moves
+// between its places by `walk`, in the last six seconds at each.
+fn Camera::at(f64 t, f64 walk, f64 shape) : Camera
+{
+    f64 round = floor(walk / STAY);
+    usize i = to_int<usize>(round - floor(round / to_float<f64>(PLACES)) * to_float<f64>(PLACES));
+    f64 k = clamp((walk - round * STAY - STAY + 6.0) / 6.0, 0.0, 1.0);
+    k = k * k * (3.0 - 2.0 * k);
+    array<f64, 4> a = place(i);
+    array<f64, 4> b = place(i + 1);
+    array<f64, 4> now = [0.0; 4];
+    foreach (j in 0..4: usize) { now[j] = a[j] * (1.0 - k) + b[j] * k; }
+    f64 angle = 1.15 + t * 0.045;
+    P3 eye = p3(now[0] * cos(angle), now[1] + 0.12 * sin(t * 0.31), now[0] * sin(angle));
+    P3 ahead = unit(minus(p3(0.35 * sin(t * 0.13), now[2], 0.35 * cos(t * 0.11)), eye));
+    P3 right = unit(cross(ahead, p3(0.0, 1.0, 0.0)));
+    f64 down = now[3] * min(shape / 1.5, 1.0);
+    Camera { .eye = eye, .right = right, .up = cross(right, ahead), .ahead = ahead, .across = down / shape, .down = down }
+}
+
+// Where a point falls in a picture w by h, from its top left corner, and
+// how far off it is: `see` in the shaders, in CobaltC.
+fn Camera::see(ref<Camera, shared> c, P3 p, f64 w, f64 h) : P3
+{
+    P3 q = minus(p, c.eye);
+    f64 off = dot(q, c.ahead);
+    p3((0.5 + 0.5 * dot(q, c.right) * c.across / off) * w, (0.5 - 0.5 * dot(q, c.up) * c.down / off) * h, off)
+}
+
+// ------------------------------------------------------------ the shaders
+//
+// Each is GLSL, the card's language, kept here as lines of text. A
+// vertex shader runs once for each corner or point; a fragment shader
+// runs once for each pixel that is covered.
+
+fn joined(slice<str, shared> lines) : String
+{
+    String s = String::new();
+    foreach (l in lines)
+    {
+        String::append(&mut s, *l);
+        String::append(&mut s, "\n");
+    }
+    s
+}
+
+// What every shader of the room shares: the camera, the clock, the
+// lamps, and how the ball's mirrors throw their light.
+fn common() : String
+{
+    joined(&["uniform vec4 eye;",
+             "uniform vec4 right;",
+             "uniform vec4 up;",
+             "uniform vec4 ahead;",
+             "uniform vec4 lens;          // how much the lens enlarges across and up; two numbers for depth",
+             "uniform vec4 clock;         // seconds; the picture's height; beats of the music; which way of lighting",
+             "uniform vec4 ball;          // cosine and sine of how far the ball has turned",
+             "uniform vec4 levels;        // how strong are: lamps on the ball, moving lights, lasers, the floor",
+             "uniform vec4 pin_at[3];     // the lamps that shine on the ball",
+             "uniform vec4 pin_of[3];",
+             "uniform vec4 head_at[6];    // the moving lights: where, which way, what colour",
+             "uniform vec4 head_to[6];",
+             "uniform vec4 head_of[6];",
+             "uniform sampler2D map;      // the light the ball throws on the walls, floor and ceiling",
+             "uniform sampler2D pools;    // and what the moving lights throw there",
+             "uniform sampler2D tile_at;  // which way each mirror faces, a row of the ball to a row",
+             "const vec3 MIDDLE = vec3(0.0, 4.35, 0.0);",
+             "const float BIG = 1.1;",
+             "const float ROWS = 40.0;",
+             "const vec3 ROOM = vec3(9.0, 7.0, 9.0);",
+             "float hash(float n) { return fract(sin(n * 12.9898) * 43758.5453); }",
+             "float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }",
+             "vec3 hue(float h) { return clamp(abs(fract(h + vec3(0.0, 0.6667, 0.3333)) * 6.0 - 3.0) - 1.0, 0.0, 1.0); }",
+             "vec4 see(vec3 p)",
+             "{",
+             "    vec3 q = p - eye.xyz;",
+             "    float off = dot(q, ahead.xyz);",
+             "    return vec4(dot(q, right.xyz) * lens.x, dot(q, up.xyz) * lens.y, off * lens.z + lens.w, off);",
+             "}",
+             "vec3 through(vec2 uv)",
+             "{",
+             "    vec2 at = (uv * 2.0 - 1.0) / lens.xy;",
+             "    return normalize(ahead.xyz + right.xyz * at.x + up.xyz * at.y);",
+             "}",
+             "// Turned with the ball, and back.",
+             "vec3 with_ball(vec3 v) { return vec3(v.x * ball.x - v.z * ball.y, v.y, v.x * ball.y + v.z * ball.x); }",
+             "vec3 on_ball(vec3 v) { return vec3(v.x * ball.x + v.z * ball.y, v.y, v.z * ball.x - v.x * ball.y); }",
+             "// How far to the wall, floor or ceiling from `p` along `d`.",
+             "float to_wall(vec3 p, vec3 d)",
+             "{",
+             "    vec3 far = (vec3(sign(d.x) * ROOM.x, d.y > 0.0 ? ROOM.y : 0.0, sign(d.z) * ROOM.z) - p) / (d + vec3(equal(d, vec3(0.0))) * 1e-6);",
+             "    return min(far.x, min(far.y, far.z));",
+             "}",
+             "// The mirror on the side of the ball that `n` points to: which way it",
+             "// faces, and where in the mirror `n` falls.",
+             "vec4 mirror(vec3 n, out vec2 part)",
+             "{",
+             "    vec3 m = on_ball(n);",
+             "    float high = (asin(clamp(m.y, -1.0, 1.0)) / 3.14159265 + 0.5) * ROWS;",
+             "    int row = int(clamp(floor(high), 0.0, ROWS - 1.0));",
+             "    float many = texelFetch(tile_at, ivec2(95, row), 0).x;",
+             "    float along = fract(atan(m.z, m.x) / 6.28318531) * many;",
+             "    part = vec2(fract(along), high - float(row));",
+             "    vec4 t = texelFetch(tile_at, ivec2(int(min(along, many - 1.0)), row), 0);",
+             "    return vec4(with_ball(t.xyz), t.w);",
+             "}",
+             "// Where a place on the floor, the ceiling or a wall is in the map of the",
+             "// ball's light, in the map's pixels: 768 of them to 18 metres.",
+             "const float SCALE = 768.0 / 18.0;",
+             "vec4 chart(vec3 n)",
+             "{",
+             "    if (n.y > 0.5) { return vec4(0.0, 0.0, 768.0, 768.0); }",
+             "    if (n.y < -0.5) { return vec4(768.0, 0.0, 768.0, 768.0); }",
+             "    if (n.x > 0.5) { return vec4(0.0, 768.0, 768.0, 298.0); }",
+             "    if (n.x < -0.5) { return vec4(768.0, 768.0, 768.0, 298.0); }",
+             "    if (n.z > 0.5) { return vec4(0.0, 1068.0, 768.0, 298.0); }",
+             "    return vec4(768.0, 1068.0, 768.0, 298.0);",
+             "}",
+             "vec2 on_map(vec3 p, vec3 n)",
+             "{",
+             "    vec2 q = (abs(n.y) > 0.5) ? p.xz + 9.0 : vec2(((abs(n.x) > 0.5) ? p.z : p.x) + 9.0, p.y);",
+             "    return chart(n).xy + q * SCALE;",
+             "}",
+             "// Which way the wall faces that is at `p`.",
+             "vec3 wall_at(vec3 p)",
+             "{",
+             "    vec3 off = ROOM * vec3(1.0, 0.5, 1.0) - abs(p - vec3(0.0, 3.5, 0.0));",
+             "    if (off.y < min(off.x, off.z)) { return vec3(0.0, (p.y < 3.5) ? 1.0 : -1.0, 0.0); }",
+             "    return (off.x < off.z) ? vec3(-sign(p.x), 0.0, 0.0) : vec3(0.0, 0.0, -sign(p.z));",
+             "}",
+             "// The light the ball throws on a wall, and on something in the room: the",
+             "// same that falls on the wall behind it, seen from the ball.",
+             "vec3 thrown(vec3 p, vec3 n) { return texture(map, on_map(p, n) / vec2(1536.0, 1368.0)).rgb; }",
+             "vec3 thrown_on(vec3 p, vec3 normal)",
+             "{",
+             "    vec3 way = normalize(p - MIDDLE);",
+             "    vec3 q = MIDDLE + way * to_wall(MIDDLE, way);",
+             "    return thrown(q, wall_at(q)) * (0.20 + 1.4 * max(dot(-way, normal), 0.0));",
+             "}",
+             "// What the moving lights throw there.",
+             "vec3 swept(vec3 p, vec3 normal)",
+             "{",
+             "    vec3 sum = vec3(0.0);",
+             "    if (levels.y < 0.004) { return sum; }",
+             "    for (int i = 0; i < 6; i++)",
+             "    {",
+             "        vec3 q = p - head_at[i].xyz;",
+             "        float d2 = dot(q, q);",
+             "        q *= inversesqrt(d2);",
+             "        float c = dot(q, head_to[i].xyz);",
+             "        sum += head_of[i].rgb * smoothstep(0.976, 0.987, c) * (0.25 + 0.75 * max(dot(-q, normal), 0.0)) / (1.0 + 0.030 * d2);",
+             "    }",
+             "    return sum * 1.7;",
+             "}",
+             "// The same on a wall, read from a map that is made first: the pools of",
+             "// light are soft, so it is a small one.",
+             "vec3 pooled(vec3 p, vec3 n) { return texture(pools, on_map(p, n) / vec2(1536.0, 1368.0)).rgb; }",
+             "// The colour of a square of the dance floor just now.",
+             "vec3 panel(vec2 cell)",
+             "{",
+             "    float beat = clock.z;",
+             "    float step_of = floor(beat);",
+             "    float ease = smoothstep(0.0, 0.35, fract(beat));",
+             "    int which = int(mod(floor(beat / 16.0), 4.0));",
+             "    vec3 c;",
+             "    if (which == 0) { c = mix(hue(hash2(cell + mod(step_of - 1.0, 64.0) * 1.7)), hue(hash2(cell + mod(step_of, 64.0) * 1.7)), ease); }",
+             "    else if (which == 1) { c = hue(length(cell + 0.5) * 0.13 - beat * 0.125); }",
+             "    else if (which == 2)",
+             "    {",
+             "        float odd = mod(cell.x + cell.y + step_of, 2.0);",
+             "        c = mix(hue(step_of * 0.13), hue(step_of * 0.13 + 0.45), odd);",
+             "    }",
+             "    else { c = hue((cell.x + cell.y) * 0.07 + beat * 0.125) * (0.35 + 0.65 * step(0.45, hash2(cell + mod(step_of, 64.0) * 0.9))); }",
+             "    return c * c * 0.9 + 0.03;",
+             "}"])
+}
+
+// One triangle that covers the whole picture, for the shaders that work
+// on every pixel.
+fn whole_vertex() : String
+{
+    joined(&["#version 330 core",
+             "out vec2 uv;",
+             "void main()",
+             "{",
+             "    uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);",
+             "    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);",
+             "}"])
+}
+
+// What the moving lights throw on the walls, in the same map a quarter
+// the size.
+fn pool_fragment() : String
+{
+    String s = joined(&["#version 330 core",
+             "out vec4 colour;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["void main()",
+             "{",
+             "    vec2 q = gl_FragCoord.xy * 4.0;",
+             "    vec3 n;",
+             "    if (q.y < 768.0) { n = vec3(0.0, (q.x < 768.0) ? 1.0 : -1.0, 0.0); }",
+             "    else if (q.y < 1067.0) { n = vec3((q.x < 768.0) ? 1.0 : -1.0, 0.0, 0.0); }",
+             "    else { n = vec3(0.0, 0.0, (q.x < 768.0) ? 1.0 : -1.0); }",
+             "    q = (q - chart(n).xy) / SCALE;",
+             "    vec3 p = (n.y != 0.0) ? vec3(q.x - 9.0, (n.y > 0.0) ? 0.0 : ROOM.y, q.y - 9.0) : ((n.x != 0.0) ? vec3(-9.0 * n.x, q.y, q.x - 9.0) : vec3(q.x - 9.0, q.y, -9.0 * n.z));",
+             "    colour = vec4(swept(p, n), 1.0);",
+             "}"]));
+    s
+}
+
+// One mirror's spot of light, put in the map: the beam that leaves the
+// four corners of the mirror is followed to the wall it meets and, a
+// second time through, to the wall next to that, for the spots that lie
+// across a corner of the room.
+fn spot_vertex() : String
+{
+    String s = joined(&["#version 330 core",
+             "out vec3 light;",
+             "out vec2 at;",
+             "flat out vec4 bounds;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["void main()",
+             "{",
+             "    int which = gl_VertexID / 6;",
+             "    int c = gl_VertexID % 6;",
+             "    int lamp = which % 3;",
+             "    int tile = which / 3;",
+             "    int row = tile / 80;",
+             "    int col = tile % 80;",
+             "    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);",
+             "    light = vec3(0.0);",
+             "    at = vec2(0.0);",
+             "    bounds = vec4(0.0);",
+             "    if (float(col) >= texelFetch(tile_at, ivec2(95, row), 0).x) { return; }",
+             "    vec4 t = texelFetch(tile_at, ivec2(col, row), 0);",
+             "    vec3 face = with_ball(t.xyz);",
+             "    vec3 from = MIDDLE + face * BIG;",
+             "    vec3 in_way = normalize(from - pin_at[lamp].xyz);",
+             "    float full = -dot(in_way, face);",
+             "    if (full < 0.10) { return; }",
+             "    vec3 ray = reflect(in_way, face);",
+             "    // How far to each of the three walls it is going toward.",
+             "    vec3 goes = vec3(sign(ray.x), sign(ray.y), sign(ray.z));",
+             "    vec3 plane = vec3(goes.x * ROOM.x, ray.y > 0.0 ? ROOM.y : 0.0, goes.z * ROOM.z);",
+             "    vec3 far = (plane - from) / (ray + vec3(equal(ray, vec3(0.0))) * 1e-6);",
+             "    float first = min(far.x, min(far.y, far.z));",
+             "    vec3 n = (far.x == first) ? vec3(-goes.x, 0.0, 0.0) : ((far.y == first) ? vec3(0.0, -goes.y, 0.0) : vec3(0.0, 0.0, -goes.z));",
+             "    float along = first;",
+             "    if (gl_InstanceID == 1)",
+             "    {",
+             "        vec3 rest = far + abs(n) * 1e6;",
+             "        along = min(rest.x, min(rest.y, rest.z));",
+             "        if (along > first * 1.3 + 0.2) { return; }",
+             "        n = (rest.x == along) ? vec3(-goes.x, 0.0, 0.0) : ((rest.y == along) ? vec3(0.0, -goes.y, 0.0) : vec3(0.0, 0.0, -goes.z));",
+             "    }",
+             "    vec3 east = normalize(vec3(-face.z, 0.0, face.x) + 1e-5);",
+             "    vec3 north = cross(face, east);",
+             "    vec2 corner = vec2((c == 1 || c == 2 || c == 4) ? 1.12 : -1.12, (c == 2 || c == 4 || c == 5) ? 1.12 : -1.12);",
+             "    vec3 aside = east * corner.x + north * corner.y;",
+             "    vec3 start = from + aside * 0.040;",
+             "    vec3 way = normalize(ray + (aside - ray * dot(aside, ray)) * 0.0100);",
+             "    float toward = -dot(way, n);",
+             "    if (toward < 0.02) { return; }",
+             "    vec3 hit = start + way * (dot(plane - start, n) / dot(way, n));",
+             "    vec2 place = on_map(hit, n);",
+             "    bounds = chart(n);",
+             "    at = corner;",
+             "    // The light that fell on the mirror, over the breadth it has spread to.",
+             "    float wide = 0.040 + 0.0100 * along;",
+             "    light = pin_of[lamp].rgb * min(full * 0.0016 / (wide * (0.040 * full + 0.0100 * along)) * 17.0, 5.0) * (0.4 + 0.9 * t.w) * (0.25 + 0.75 * max(-dot(ray, n), 0.0));",
+             "    gl_Position = vec4(place / vec2(768.0, 684.0) - 1.0, 0.0, 1.0);",
+             "}"]));
+    s
+}
+
+// The spot: a square with its corners rounded by the size of the lamp.
+fn spot_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec3 light;",
+             "in vec2 at;",
+             "flat in vec4 bounds;",
+             "out vec4 colour;",
+             "void main()",
+             "{",
+             "    vec2 q = gl_FragCoord.xy - bounds.xy;",
+             "    if (q.x < 0.0 || q.y < 0.0 || q.x > bounds.z || q.y > bounds.w) { discard; }",
+             "    vec2 o = at * at;",
+             "    colour = vec4(light * (1.0 - smoothstep(0.10, 1.40, dot(o, o))), 1.0);",
+             "}"])
+}
+
+// The room and the ball, by following the line of sight from each
+// pixel: to the ball, whose mirrors send it on into the room, or to a
+// wall, the desk, or the floor, which is polished and sends part of it
+// on as well.
+fn room_fragment() : String
+{
+    String s = joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["// Tubes of neon in arches along the walls: `u` along the wall.",
+             "vec3 neon(float u, float y)",
+             "{",
+             "    vec2 q = vec2(abs(u) - 5.6, y - 2.6);",
+             "    float r = (q.y < 0.0) ? abs(q.x) : length(q);",
+             "    vec3 sum = vec3(0.0);",
+             "    for (int i = 0; i < 3; i++)",
+             "    {",
+             "        float d = abs(r - 1.0 - 0.38 * float(i));",
+             "        float beat = 0.55 + 0.45 * cos(6.28318 * (clock.z * 0.5 - float(i) / 3.0));",
+             "        sum += mix(vec3(1.0, 0.10, 0.55), mix(vec3(1.0, 0.45, 0.05), vec3(0.08, 0.55, 1.0), step(1.5, float(i))), step(0.5, float(i)))",
+             "               * (1.6 * exp(-d * d * 2600.0) + 0.10 * exp(-d * 8.0)) * beat;",
+             "    }",
+             "    return sum * step(0.0, y) * smoothstep(0.0, 0.3, y);",
+             "}",
+             "// DISCO, five by seven dots to a letter, on the wall behind the desk.",
+             "const int LETTERS[35] = int[35](30, 17, 17, 17, 17, 17, 30, 14, 4, 4, 4, 4, 4, 14, 15, 16, 16, 14, 1, 1, 30, 14, 17, 16, 16, 16, 17, 14, 14, 17, 17, 17, 17, 17, 14);",
+             "vec3 board(vec2 p)",
+             "{",
+             "    vec2 at = (p - vec2(-3.6, 2.75)) / 0.20;        // 36 by 13 lamps",
+             "    if (at.x < 0.0 || at.y < 0.0 || at.x >= 36.0 || at.y >= 13.0) { return vec3(0.0); }",
+             "    vec2 n = floor(at);",
+             "    vec2 f = at - n - 0.5;",
+             "    float lamp = exp(-dot(f, f) * 16.0);",
+             "    float beat = clock.z;",
+             "    vec3 c = hue(length((n - vec2(17.5, 6.0)) * vec2(1.0, 1.6)) * 0.045 - beat * 0.25) * 0.16;",
+             "    int letter = int(floor((n.x - 3.0) / 6.0));",
+             "    int x = int(n.x) - 3 - letter * 6;",
+             "    int y = 9 - int(n.y);",
+             "    if (n.x >= 3.0 && letter < 5 && x < 5 && y >= 0 && y < 7 && ((LETTERS[letter * 7 + y] >> (4 - x)) & 1) == 1)",
+             "    {",
+             "        c = mix(vec3(1.0, 0.85, 0.65), hue(float(letter) * 0.2 + floor(beat) * 0.2), 0.75) * (1.1 + 0.9 * exp(-3.0 * fract(beat)));",
+             "    }",
+             "    return c * lamp * 1.5;",
+             "}",
+             "// What a surface at `p`, facing `n`, looks like.",
+             "vec3 surface(vec3 p, vec3 n)",
+             "{",
+             "    vec3 base;",
+             "    vec3 own = vec3(0.0);",
+             "    if (n.y > 0.5)",
+             "    {",
+             "        base = vec3(0.10, 0.09, 0.11);",
+             "        if (max(abs(p.x), abs(p.z)) < 5.0)",
+             "        {",
+             "            vec2 cell = floor(p.xz);",
+             "            vec2 f = abs(p.xz - cell - 0.5);",
+             "            float edge = max(f.x, f.y);",
+             "            float pane = smoothstep(0.485, 0.465, edge);",
+             "            own = panel(cell) * pane * (0.55 + 0.6 * exp(-5.0 * dot(f, f))) * levels.w;",
+             "            base = mix(vec3(0.02), vec3(0.20), pane);",
+             "        }",
+             "    }",
+             "    else if (n.y < -0.5)",
+             "    {",
+             "        base = vec3(0.10);",
+             "        // Bulbs in rings round the ball, lit in turn.",
+             "        float r = length(p.xz);",
+             "        float ring = floor(r / 1.1);",
+             "        if (ring > 0.5 && ring < 7.5)",
+             "        {",
+             "            float many = ring * 12.0;",
+             "            float a = atan(p.z, p.x) / 6.28318 * many;",
+             "            vec2 q = vec2((fract(a) - 0.5) * 6.28318 * r / many, r - (ring + 0.5) * 1.1);",
+             "            float on = exp(-6.0 * fract(ring / 7.0 - clock.z * 0.25 + 1.0));",
+             "            own = vec3(1.0, 0.62, 0.25) * exp(-dot(q, q) * 500.0) * (0.05 + 1.6 * on);",
+             "        }",
+             "    }",
+             "    else",
+             "    {",
+             "        float u = (abs(n.x) > 0.5) ? p.z : p.x;",
+             "        base = vec3(0.24, 0.17, 0.27) * (0.72 + 0.28 * cos(u * 12.566)) * smoothstep(-0.2, 0.5, p.y);",
+             "        own = neon(u, p.y);",
+             "        if (n.z > 0.5) { own = (abs(u) < 3.75) ? board(p.xy) : own; }",
+             "        // The floor's glow on the foot of the wall.",
+             "        own += vec3(0.30, 0.16, 0.34) * base * exp(-p.y * 0.7) * levels.w * 0.35;",
+             "    }",
+             "    return own + base * (thrown(p, n) + pooled(p, n) + vec3(0.012, 0.008, 0.020));",
+             "}",
+             "// The desk and the two stacks of loudspeakers, as boxes.",
+             "float boxes(vec3 o, vec3 d, out vec3 n, out int which)",
+             "{",
+             "    float best = 1e9;",
+             "    n = vec3(0.0);",
+             "    which = -1;",
+             "    vec3 inverse = 1.0 / (d + vec3(equal(d, vec3(0.0))) * 1e-6);",
+             "    for (int i = 0; i < 3; i++)",
+             "    {",
+             "        vec3 middle = (i == 0) ? vec3(0.0, 0.58, -7.6) : vec3((i == 1) ? -3.0 : 3.0, 1.15, -8.0);",
+             "        vec3 half_size = (i == 0) ? vec3(1.6, 0.58, 0.35) : vec3(0.75, 1.15, 0.6);",
+             "        vec3 a = (middle - half_size - o) * inverse;",
+             "        vec3 b = (middle + half_size - o) * inverse;",
+             "        vec3 near = min(a, b);",
+             "        vec3 far = max(a, b);",
+             "        float from = max(near.x, max(near.y, near.z));",
+             "        if (from > 0.0 && from < min(far.x, min(far.y, far.z)) && from < best)",
+             "        {",
+             "            best = from;",
+             "            which = i;",
+             "            n = -sign(d) * vec3(equal(near, vec3(from)));",
+             "        }",
+             "    }",
+             "    return best;",
+             "}",
+             "vec3 box_look(vec3 p, vec3 n, int which)",
+             "{",
+             "    vec3 own = vec3(0.0);",
+             "    float beat = clock.z;",
+             "    if (n.z > 0.5 && which == 0)",
+             "    {",
+             "        // Bars that jump to the music.",
+             "        vec2 at = vec2(p.x + 1.6, p.y - 0.12) / vec2(0.16, 0.07);",
+             "        vec2 k = floor(at);",
+             "        vec2 f = abs(at - k - 0.5);",
+             "        float high = (0.35 + 0.65 * hash(k.x + floor(beat * 2.0) * 3.1)) * (1.0 - 0.6 * fract(beat * 2.0)) * 13.0;",
+             "        own = hue(0.36 - k.y * 0.028) * step(k.y, high) * step(max(f.x, f.y), 0.40) * step(0.0, at.y) * step(at.y, 14.0) * 0.8;",
+             "    }",
+             "    else if (n.z > 0.5)",
+             "    {",
+             "        // Two cones, that move with the drum.",
+             "        float side = (which == 1) ? -3.0 : 3.0;",
+             "        for (int i = 0; i < 2; i++)",
+             "        {",
+             "            float r = length(vec2(p.x - side, p.y - 0.62 - 1.05 * float(i)));",
+             "            float push = 0.03 * exp(-6.0 * fract(beat));",
+             "            own += vec3(0.10, 0.09, 0.12) * (smoothstep(0.02, 0.0, abs(r - 0.44)) + 0.5 * smoothstep(0.015, 0.0, abs(r - 0.15 - push)) + 0.25 * step(r, 0.42) * r);",
+             "            own += vec3(0.10, 0.30, 1.0) * smoothstep(0.03, 0.0, abs(r - 0.48)) * (0.25 + exp(-5.0 * fract(beat)));",
+             "        }",
+             "    }",
+             "    return own + vec3(0.09) * (thrown_on(p, n) + swept(p, n) + 0.02);",
+             "}",
+             "// What is seen from `o` along `d` but for the ball and what is polished.",
+             "vec3 look(vec3 o, vec3 d)",
+             "{",
+             "    float far = to_wall(o, d);",
+             "    vec3 p = o + d * far;",
+             "    return surface(p, wall_at(p));",
+             "}",
+             "// How far to the ball, or -1; `miss` is by how much it is missed.",
+             "float to_ball(vec3 o, vec3 d, out float miss)",
+             "{",
+             "    vec3 q = MIDDLE - o;",
+             "    float along = dot(q, d);",
+             "    float off = sqrt(max(dot(q, q) - along * along, 0.0));",
+             "    miss = off - BIG;",
+             "    if (along < 0.0) { miss = 9.0; }",
+             "    return (miss < 0.0 && along > 0.0) ? along - sqrt(BIG * BIG - off * off) : -1.0;",
+             "}",
+             "vec3 mirrors(vec3 p, vec3 d, bool whole)",
+             "{",
+             "    vec2 part;",
+             "    vec4 face = mirror(normalize(p - MIDDLE), part);",
+             "    vec3 r = reflect(d, face.xyz);",
+             "    float fuzz = clamp(length(p - eye.xyz) * 2.0 / (clock.y * lens.y) / 0.086, 0.02, 0.5);",
+             "    vec2 e = 0.5 - abs(part - 0.5);",
+             "    float glass = smoothstep(0.03, 0.03 + fuzz, min(e.x, e.y));",
+             "    vec3 c;",
+             "    if (whole) { c = look(p + r * 0.01, r) * 0.95; }",
+             "    else { c = hue(face.w * 7.0) * 0.12 + 0.05; }",
+             "    for (int i = 0; i < 3; i++)",
+             "    {",
+             "        float g = dot(r, normalize(pin_at[i].xyz - p));",
+             "        c += pin_of[i].rgb * (smoothstep(0.9965, 0.9995, g) * 26.0 + 0.16 * pow(max(g, 0.0), 10.0) + 0.06 * max(g, 0.0));",
+             "    }",
+             "    for (int i = 0; i < 6; i++) { c += head_of[i].rgb * smoothstep(0.994, 0.999, dot(r, normalize(head_at[i].xyz - p))) * 3.0; }",
+             "    // Every mirror a little different, and a dark line between them.",
+             "    return mix(vec3(0.012, 0.012, 0.016), c * (0.7 + 0.5 * face.w) + vec3(0.030, 0.030, 0.038), glass);",
+             "}",
+             "void main()",
+             "{",
+             "    vec3 d = through(uv);",
+             "    vec3 o = eye.xyz;",
+             "    float miss;",
+             "    float far = to_ball(o, d, miss);",
+             "    vec3 c;",
+             "    vec3 n;",
+             "    int which;",
+             "    float box = boxes(o, d, n, which);",
+             "    if (far > 0.0) { c = mirrors(o + d * far, d, true); }",
+             "    else if (box < 1e8)",
+             "    {",
+             "        far = box;",
+             "        c = box_look(o + d * far, n, which);",
+             "    }",
+             "    else",
+             "    {",
+             "        far = to_wall(o, d);",
+             "        vec3 p = o + d * far;",
+             "        if (p.y < 0.01 && d.y < 0.0)",
+             "        {",
+             "            c = surface(p, vec3(0.0, 1.0, 0.0));",
+             "            vec3 r = vec3(d.x, -d.y, d.z);",
+             "            float gives = 0.10 + 0.70 * pow(1.0 - r.y, 5.0);",
+             "            // Seams between the squares give nothing back.",
+             "            float beyond;",
+             "            float hit = to_ball(p, r, beyond);",
+             "            vec3 back;",
+             "            vec3 m;",
+             "            int w;",
+             "            float b = boxes(p, r, m, w);",
+             "            if (hit > 0.0) { back = mirrors(p + r * hit, r, false) * 2.0; }",
+             "            else if (b < 1e8) { back = box_look(p + r * b, m, w); }",
+             "            else { back = look(p, r); }",
+             "            c += back * gives;",
+             "        }",
+             "        else { c = look(o, d); }",
+             "        // The rod the ball hangs from.",
+             "        vec2 q = o.xz + d.xz * (-dot(o.xz, d.xz) / dot(d.xz, d.xz));",
+             "        float y = o.y + d.y * (-dot(o.xz, d.xz) / dot(d.xz, d.xz));",
+             "        if (length(q) < 0.03 && y > MIDDLE.y) { c = vec3(0.03) + 0.1 * swept(vec3(0.0, y, 0.0), -d); }",
+             "    }",
+             "    // The last number is how much stands before the haze: nothing here.",
+             "    colour = vec4(c, 0.0);",
+             "    float off = far * dot(d, ahead.xyz);",
+             "    gl_FragDepth = clamp(0.5 + 0.5 * (off * lens.z + lens.w) / off, 0.0, 1.0);",
+             "}"]));
+    s
+}
+
+// How everybody stands just now: a row to a person, three places to a
+// limb: where it starts and how thick it is there, where it ends and
+// how thick, and what covers it. From this picture the bodies are
+// drawn.
+fn pose_fragment() : String
+{
+    String s = joined(&["#version 330 core",
+             "out vec4 colour;",
+             "uniform vec4 upside;        // unused here; how many people there are",
+             "uniform vec4 order[9];      // who is drawn in which row, the nearest first"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["// Where a knee or elbow is, between `a` and `b`, with both halves `l` long.",
+             "vec3 joint(vec3 a, vec3 b, float l, vec3 toward)",
+             "{",
+             "    vec3 d = b - a;",
+             "    float far = length(d);",
+             "    d /= far;",
+             "    return 0.5 * (a + b) + normalize(toward - d * dot(toward, d)) * sqrt(max(l * l - 0.25 * far * far, 0.0004));",
+             "}",
+             "void main()",
+             "{",
+             "    int bone = int(gl_FragCoord.x) / 3;",
+             "    int part = int(gl_FragCoord.x) % 3;",
+             "",
+             "    // Who it is, and how they dance.",
+             "    int line = int(gl_FragCoord.y);",
+             "    float who = order[line / 4][line % 4];",
+             "    bool dj = who > upside.y - 1.5;",
+             "    float luck = hash(who + 0.5);",
+             "    float beat = clock.z + (luck - 0.5) * 0.16;",
+             "    int style = int(mod(who * 3.0 + floor(clock.z / 16.0 + luck), 5.0));",
+             "    if (dj) { style = 5; }",
+             "    float sway = sin(3.14159 * beat + 6.28 * floor(luck * 2.0) * 0.5);",
+             "    float drop = cos(6.28318 * beat);",
+             "    float turn = 0.40 * sway * (style == 2 ? 1.7 : 1.0);",
+             "    vec3 across = vec3(cos(turn), 0.0, sin(turn));",
+             "    vec3 front = vec3(-across.z, 0.0, across.x);",
+             "    vec3 hip = vec3(0.075 * sway, 0.90 + 0.035 * drop, 0.0);",
+             "    vec3 chest = hip + vec3(-0.055 * sway, 0.44, 0.03 + 0.02 * drop);",
+             "    vec3 neck = chest + vec3(0.0, 0.13, 0.0);",
+             "    vec3 head = neck + vec3(0.03 * sway, 0.15, 0.03 + 0.02 * drop);",
+             "    vec3 hand[2];",
+             "    vec3 foot[2];",
+             "    for (int i = 0; i < 2; i++)",
+             "    {",
+             "        float s = float(i) * 2.0 - 1.0;",
+             "        float mine = sway * s;",
+             "        foot[i] = vec3(s * 0.15 + 0.05 * sway, 0.05 + 0.09 * max(mine, 0.0) * (dj ? 0.0 : 1.0), 0.05 * mine);",
+             "        vec3 h;",
+             "        if (style == 0) { h = (s > 0.0) ? mix(vec3(0.42, 2.02, 0.12), vec3(-0.16, 0.95, 0.24), 0.5 - 0.5 * sin(3.14159 * beat)) : vec3(-0.30, 0.98, 0.04); }",
+             "        else if (style == 1) { h = vec3(s * 0.24 + 0.20 * sway, 1.95 + 0.05 * drop, 0.10); }",
+             "        else if (style == 2) { h = vec3(s * 0.34, 1.16 + 0.06 * mine, 0.0) + front * (0.24 + 0.16 * mine); }",
+             "        else if (style == 3) { h = vec3(s * (0.05 + 0.16 * abs(sin(3.14159 * beat))), 1.52, 0.36); }",
+             "        else if (style == 4) { h = vec3(s * 0.50, 1.40 + 0.34 * mine, 0.16); }",
+             "        else { h = (s > 0.0) ? vec3(0.30, 1.18 + 0.02 * drop, 0.42) : mix(vec3(-0.30, 1.18, 0.42), vec3(-0.34, 1.95, 0.10), smoothstep(0.2, 0.6, sin(clock.z * 0.196))); }",
+             "        hand[i] = h;",
+             "    }",
+             "    int w = bone % 2;",
+             "    float s = float(w) * 2.0 - 1.0;",
+             "    vec3 shoulder = chest + across * s * 0.19 + vec3(0.0, 0.05, 0.0);",
+             "    vec3 socket = hip + across * s * 0.09;",
+             "    vec3 reach = hand[w] - shoulder;",
+             "    if (length(reach) > 0.55) { hand[w] = shoulder + normalize(reach) * 0.55; }",
+             "    vec3 elbow = joint(shoulder, hand[w], 0.285, vec3(s * 0.8, -0.7, -0.25));",
+             "    vec3 knee = joint(socket, foot[w] + vec3(0.0, 0.05, 0.0), 0.445, vec3(s * 0.25, 0.0, 1.0));",
+             "",
+             "    // The limbs: from where to where, how thick at each end.",
+             "    bool dress = hash(who + 7.7) < 0.42 && !dj;",
+             "    float mane = hash(who + 3.3);",
+             "    vec3 a = hip;",
+             "    vec3 b = chest;",
+             "    float ra = 0.122;",
+             "    float rb = 0.150;",
+             "    vec3 skin = mix(vec3(0.62, 0.40, 0.28), vec3(0.20, 0.11, 0.07), hash(who + 1.1));",
+             "    vec3 shirt = mix(hue(hash(who + 2.2)), vec3(0.9), 0.25 + 0.5 * step(0.7, luck)) * 0.55;",
+             "    vec3 trousers = (hash(who + 4.4) < 0.4) ? vec3(0.55) : mix(vec3(0.3), hue(hash(who + 5.5)), 0.5) * 0.20 + 0.02;",
+             "    vec3 cloth = shirt;",
+             "    float shines = (hash(who + 6.6) < 0.45) ? 1.0 : 0.0;",
+             "    if (dress) { shines = 1.0; }",
+             "    if (bone >= 2 && bone < 4) { a = shoulder; b = elbow; ra = 0.055; rb = 0.045; }",
+             "    else if (bone >= 4 && bone < 6) { a = elbow; b = hand[w]; ra = 0.045; rb = dress ? 0.030 : 0.042; cloth = dress ? skin : shirt; }",
+             "    else if (bone >= 6 && bone < 8) { a = hand[w]; b = hand[w] + normalize(hand[w] - elbow) * 0.09; ra = 0.040; rb = 0.028; cloth = skin; shines = 0.0; }",
+             "    else if (bone >= 8 && bone < 10) { a = socket; b = knee; ra = 0.090; rb = 0.062; cloth = dress ? skin : trousers; shines = 0.0; }",
+             "    else if (bone >= 10 && bone < 12) { a = knee; b = foot[w] + vec3(0.0, 0.05, 0.0); ra = 0.060; rb = dress ? 0.035 : 0.105; cloth = dress ? skin : trousers; shines = 0.0; }",
+             "    else if (bone >= 12 && bone < 14) { a = foot[w] + vec3(0.0, 0.0, -0.03); b = foot[w] + vec3(s * 0.04, -0.012, 0.15); ra = 0.045; rb = 0.036; cloth = vec3(0.05); shines = 0.0; }",
+             "    else if (bone == 14) { a = neck - vec3(0.0, 0.06, 0.0); b = head; ra = 0.055; rb = 0.055; cloth = skin; shines = 0.0; }",
+             "    else if (bone == 15) { a = head; b = head + vec3(0.0, 0.055, 0.01); ra = 0.090; rb = 0.100; cloth = skin; shines = 0.0; }",
+             "    else if (bone == 16)",
+             "    {",
+             "        // Hair: a round head of it, long, or short.",
+             "        a = head + vec3(0.0, 0.075, -0.030);",
+             "        b = a;",
+             "        ra = (mane < 0.33) ? 0.190 : 0.112;",
+             "        if (mane > 0.66) { b = head + vec3(-0.05 * sway, -0.20, -0.09); }",
+             "        rb = (mane > 0.66) ? ra * 0.8 : ra;",
+             "        cloth = mix(vec3(0.020, 0.013, 0.010), vec3(0.32, 0.18, 0.07), step(0.72, hash(who + 8.8)));",
+             "        shines = 0.0;",
+             "    }",
+             "    else if (bone == 17)",
+             "    {",
+             "        // A skirt that swings out, or the top of the trousers.",
+             "        a = hip + vec3(0.0, dress ? 0.10 : 0.02, 0.0);",
+             "        b = hip + (dress ? vec3(-0.05 * sway, -0.36, 0.0) : vec3(0.0, -0.05, 0.0));",
+             "        ra = 0.135;",
+             "        rb = dress ? 0.27 + 0.04 * abs(sway) : 0.130;",
+             "        cloth = dress ? shirt : trousers;",
+             "        shines = dress ? 1.0 : 0.0;",
+             "    }",
+             "    else if (bone == 1) { a = chest - across * 0.13 + vec3(0.0, 0.03, 0.0); b = chest + across * 0.13 + vec3(0.0, 0.03, 0.0); ra = 0.085; rb = 0.085; }",
+             "",
+             "",
+             "    // Set down in the room.",
+             "    float size = 0.93 + 0.15 * hash(who + 9.9);",
+             "    float face = 6.28318 * hash(who + 10.1) + 0.3 * sin(clock.x * 0.21 + who);",
+             "    float r = 1.0 + 3.6 * sqrt((who + 0.5) / upside.y);",
+             "    vec3 spot = vec3(r * cos(who * 2.39996), 0.0, r * sin(who * 2.39996));",
+             "    spot.xz += 0.16 * vec2(sin(clock.x * 0.31 + who * 2.0), cos(clock.x * 0.27 + who * 3.0));",
+             "    if (dj)",
+             "    {",
+             "        spot = vec3(0.0, 0.18, -8.35);",
+             "        face = 0.0;",
+             "    }",
+             "    float fc = cos(face);",
+             "    float fs = sin(face);",
+             "    if (part == 0) { colour = vec4(vec3(a.x * fc + a.z * fs, a.y, a.z * fc - a.x * fs) * size + spot, ra * size); }",
+             "    else if (part == 1) { colour = vec4(vec3(b.x * fc + b.z * fs, b.y, b.z * fc - b.x * fs) * size + spot, rb * size); }",
+             "    else { colour = vec4(cloth, shines); }",
+             "}"]));
+    s
+}
+
+// The people. No corner is sent: from its number each finds which limb
+// it is on and where round it, and reads where the limb is. A second
+// time through they are drawn upside down, for the polished floor.
+fn dancer_vertex() : String
+{
+    String s = joined(&["#version 330 core",
+             "out vec3 place;",
+             "out vec3 normal;",
+             "out vec3 cloth;",
+             "flat out float shines;",
+             "out vec3 soft;              // the light that changes slowly from place to place",
+             "uniform vec4 upside;        // -1 for the picture in the floor; how many there are",
+             "uniform sampler2D pose;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["void main()",
+             "{",
+             "    int bone = gl_VertexID / 288;",
+             "    int k = gl_VertexID % 288;",
+             "    int quad = k / 6;",
+             "    int c = k % 6;",
+             "    int side = quad % 8 + ((c == 1 || c == 2 || c == 4) ? 1 : 0);",
+             "    int ring = quad / 8 + ((c == 2 || c == 4 || c == 5) ? 1 : 0);",
+             "    vec4 start = texelFetch(pose, ivec2(bone * 3, gl_InstanceID), 0);",
+             "    vec4 stop = texelFetch(pose, ivec2(bone * 3 + 1, gl_InstanceID), 0);",
+             "    vec4 cover = texelFetch(pose, ivec2(bone * 3 + 2, gl_InstanceID), 0);",
+             "    cloth = cover.rgb;",
+             "    shines = cover.a;",
+             "    vec3 a = start.xyz;",
+             "    vec3 b = stop.xyz;",
+             "",
+             "    // A limb is a tube with rounded ends, eight-sided.",
+             "    vec3 axis = b - a;",
+             "    float long_ = length(axis);",
+             "    axis = (long_ > 0.0005) ? axis / long_ : vec3(0.0, 1.0, 0.0);",
+             "    vec3 u = normalize(cross(axis, (abs(axis.y) > 0.8) ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0)));",
+             "    vec3 v = cross(axis, u);",
+             "    float turned = 6.28318 * float(side) / 8.0;",
+             "    vec3 out_way = u * cos(turned) + v * sin(turned);",
+             "    float tip = (ring == 0) ? -1.5708 : ((ring == 1) ? -0.75 : ((ring == 5) ? 0.75 : ((ring == 6) ? 1.5708 : 0.0)));",
+             "    float along = (ring <= 2) ? 0.0 : ((ring == 3) ? 0.5 : 1.0);",
+             "    if (bone == 17 && stop.w > 0.2) { tip *= 0.25; }",
+             "    normal = cos(tip) * out_way + sin(tip) * axis;",
+             "    vec3 p = mix(a, b, along) + mix(start.w, stop.w, along) * normal;",
+             "    gl_Position = see(vec3(p.x, p.y * upside.x, p.z));",
+             "    // The picture in the floor is lit as the one who stands on it.",
+             "    place = p;",
+             "    soft = swept(p, normal) + vec3(0.045, 0.030, 0.070) * (0.6 + 0.4 * normal.y);",
+             "    vec3 under = (max(abs(p.x), abs(p.z)) < 5.0) ? panel(floor(p.xz)) : vec3(0.15);",
+             "    soft += under * levels.w * (0.55 - 0.45 * normal.y) * exp(-p.y * 0.55) * 0.75;",
+             "}"]));
+    s
+}
+
+// Somebody's cloth or skin, in the light of the ball, the moving lights
+// and the floor.
+fn dancer_fragment() : String
+{
+    String s = joined(&["#version 330 core",
+             "in vec3 place;",
+             "in vec3 normal;",
+             "in vec3 cloth;",
+             "flat in float shines;",
+             "in vec3 soft;",
+             "out vec4 colour;",
+             "uniform vec4 upside;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["void main()",
+             "{",
+             "    if (upside.x < 0.0)",
+             "    {",
+             "        // In the floor they are faint, and drawn simply.",
+             "        colour = vec4(cloth * soft, 0.20);",
+             "        return;",
+             "    }",
+             "    vec3 n = normalize(normal);",
+             "    vec3 p = place;",
+             "    vec3 d = normalize(p - eye.xyz);",
+             "    vec3 light = thrown_on(p, n) + soft;",
+             "    // A rim of light from behind.",
+             "    float rim = pow(1.0 - abs(dot(n, d)), 3.0);",
+             "    vec3 c = cloth * light + rim * vec3(0.10, 0.05, 0.16) * (0.4 + levels.y);",
+             "    if (shines > 0.5)",
+             "    {",
+             "        // Sequins: each a small mirror that flashes when it is turned right.",
+             "        vec2 cell = floor(vec2(atan(n.z, n.x) * 22.0, p.y * 95.0));",
+             "        float glint = pow(0.5 + 0.5 * sin(hash2(cell) * 6.28 + clock.x * (2.0 + 5.0 * hash2(cell + 3.0))), 24.0);",
+             "        c += (cloth + 0.2) * glint * (light * 1.4 + 0.05);",
+             "    }",
+             "    colour = vec4(c, clamp(1.15 - length(p - eye.xyz) * 0.11, 0.0, 1.0));",
+             "}"]));
+    s
+}
+
+// The haze in the air, a quarter the size of the picture: the moving
+// lights' beams, and the lamps themselves. A beam's light along a line
+// of sight is reckoned where the two pass closest.
+fn haze_fragment() : String
+{
+    String s = joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["float noise(vec2 p)",
+             "{",
+             "    vec2 i = floor(p);",
+             "    vec2 f = p - i;",
+             "    f = f * f * (3.0 - 2.0 * f);",
+             "    return mix(mix(hash2(i), hash2(i + vec2(1.0, 0.0)), f.x), mix(hash2(i + vec2(0.0, 1.0)), hash2(i + 1.0), f.x), f.y);",
+             "}",
+             "vec3 beam(vec3 o, vec3 d, float far, vec3 from, vec3 way, float reach, float thin, float opens)",
+             "{",
+             "    vec3 w = o - from;",
+             "    float b = dot(d, way);",
+             "    float s2 = max(1.0 - b * b, 0.0004);",
+             "    float along = clamp((dot(way, w) - b * dot(d, w)) / s2, 0.05, reach);",
+             "    float t = clamp(along * b - dot(d, w), 0.0, far);",
+             "    vec3 p = o + d * t;",
+             "    along = clamp(dot(p - from, way), 0.05, reach);",
+             "    float wide = thin + opens * along;",
+             "    vec3 off = p - from - way * along;",
+             "    float smoke = 0.55 + 0.9 * noise(p.xy * 0.9 + vec2(clock.x * 0.12, p.z * 0.8)) * noise(p.zy * 0.7 - vec2(clock.x * 0.09, 3.0));",
+             "    return vec3(exp(-dot(off, off) / (wide * wide)) * smoke / (wide * max(sqrt(s2), 0.18)) / (1.0 + 0.06 * along * along));",
+             "}",
+             "void main()",
+             "{",
+             "    vec3 d = through(uv);",
+             "    vec3 o = eye.xyz;",
+             "    float far = to_wall(o, d);",
+             "    vec3 q = MIDDLE - o;",
+             "    float mid = dot(q, d);",
+             "    float off = dot(q, q) - mid * mid;",
+             "    if (mid > 0.0 && off < BIG * BIG) { far = mid - sqrt(BIG * BIG - off); }",
+             "    vec3 sum = vec3(0.0);",
+             "    for (int i = 0; i < 6; i++)",
+             "    {",
+             "        vec3 from = head_at[i].xyz;",
+             "        vec3 way = head_to[i].xyz;",
+             "        sum += head_of[i].rgb * beam(o, d, far, from, way, to_wall(from, way), 0.05, 0.15) * 0.030;",
+             "        vec3 w = from - o;",
+             "        float near = dot(w, w) - pow(dot(w, d), 2.0);",
+             "        float facing = max(dot(-normalize(w), way), 0.0);",
+             "        sum += head_of[i].rgb * exp(-near * 90.0) * (0.25 + 6.0 * pow(facing, 24.0));",
+             "    }",
+             "    for (int i = 0; i < 3; i++)",
+             "    {",
+             "        vec3 from = pin_at[i].xyz;",
+             "        vec3 way = normalize(MIDDLE - from);",
+             "        sum += pin_of[i].rgb * beam(o, d, far, from, way, length(MIDDLE - from) - BIG, 0.10, 0.085) * 0.016;",
+             "        vec3 w = from - o;",
+             "        float near = dot(w, w) - pow(dot(w, d), 2.0);",
+             "        sum += pin_of[i].rgb * exp(-near * 60.0) * 0.9;",
+             "    }",
+             "    // The air about the ball, and over the floor.",
+             "    float close = max(sqrt(max(off, 0.0)) - BIG, 0.0);",
+             "    if (mid > 0.0) { sum += (pin_of[0].rgb + pin_of[1].rgb + pin_of[2].rgb ) * 0.007 * exp(-close * 1.3); }",
+             "    colour = vec4(sum, 1.0);",
+             "}"]));
+    s
+}
+
+// The ball's own beams: from every mirror that a lamp lights, a thin
+// ribbon of light turned toward us, to where it meets a wall.
+fn ray_vertex() : String
+{
+    String s = joined(&["#version 330 core",
+             "out vec3 light;",
+             "out vec2 at;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["void main()",
+             "{",
+             "    int which = gl_VertexID / 6;",
+             "    int c = gl_VertexID % 6;",
+             "    int lamp = which % 3;",
+             "    int tile = which / 3;",
+             "    int row = tile / 80;",
+             "    int col = tile % 80;",
+             "    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);",
+             "    light = vec3(0.0);",
+             "    at = vec2(0.0);",
+             "    if (float(col) >= texelFetch(tile_at, ivec2(95, row), 0).x) { return; }",
+             "    vec4 t = texelFetch(tile_at, ivec2(col, row), 0);",
+             "    vec3 face = with_ball(t.xyz);",
+             "    vec3 from = MIDDLE + face * BIG;",
+             "    vec3 in_way = normalize(from - pin_at[lamp].xyz);",
+             "    float full = -dot(in_way, face);",
+             "    // Three in ten is seen: in the others the air is clear.",
+             "    float shown = hash(float(tile) * 1.7 + float(lamp));",
+             "    if (full < 0.10 || shown < 0.70) { return; }",
+             "    vec3 ray = reflect(in_way, face);",
+             "    float long_ = to_wall(from, ray);",
+             "    float side = (c == 1 || c == 2 || c == 4) ? 1.0 : -1.0;",
+             "    float end = (c == 2 || c == 4 || c == 5) ? 1.0 : 0.0;",
+             "    vec3 p = from + ray * long_ * end;",
+             "    vec3 off = normalize(cross(ray, p - eye.xyz));",
+             "    float wide = 0.040 + 0.008 * long_ * end;",
+             "    p += off * side * wide * 1.5;",
+             "    float toward = max(dot(ray, normalize(eye.xyz - from)), 0.0);",
+             "    light = pin_of[lamp].rgb * full * (0.4 + shown) * (0.018 + 0.14 * pow(toward, 10.0)) * mix(1.0, 0.10, end);",
+             "    at = vec2(side * 1.5, end);",
+             "    gl_Position = see(p);",
+             "    if (gl_Position.w < 0.3) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }",
+             "}"]));
+    s
+}
+
+// A ribbon, brightest along its middle.
+fn ray_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec3 light;",
+             "in vec2 at;",
+             "out vec4 colour;",
+             "void main() { colour = vec4(light * exp(-2.2 * at.x * at.x), 1.0); }"])
+}
+
+// The flash of a mirror that sends a lamp's light straight at us.
+fn glint_vertex() : String
+{
+    String s = joined(&["#version 330 core",
+             "out vec3 light;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["void main()",
+             "{",
+             "    int lamp = gl_VertexID % 3;",
+             "    int tile = gl_VertexID / 3;",
+             "    int row = tile / 80;",
+             "    int col = tile % 80;",
+             "    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);",
+             "    gl_PointSize = 1.0;",
+             "    light = vec3(0.0);",
+             "    if (float(col) >= texelFetch(tile_at, ivec2(95, row), 0).x) { return; }",
+             "    vec3 face = with_ball(texelFetch(tile_at, ivec2(col, row), 0).xyz);",
+             "    vec3 from = MIDDLE + face * BIG;",
+             "    vec3 way = normalize(eye.xyz - from);",
+             "    float g = dot(reflect(normalize(from - pin_at[lamp].xyz), face), way);",
+             "    float power = smoothstep(0.985, 0.9995, g);",
+             "    if (power <= 0.0 || dot(way, face) < 0.02) { return; }",
+             "    light = (pin_of[lamp].rgb + 0.15 * dot(pin_of[lamp].rgb, vec3(0.33))) * power * power * 1.8;",
+             "    gl_Position = see(from + face * 0.03);",
+             "    gl_PointSize = clock.y * (0.03 + 0.17 * power * power);",
+             "}"]));
+    s
+}
+
+// A star of light with four long points and four short.
+fn glint_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec3 light;",
+             "out vec4 colour;",
+             "void main()",
+             "{",
+             "    vec2 q = abs(gl_PointCoord * 2.0 - 1.0);",
+             "    float fade = max(1.0 - dot(q, q), 0.0);",
+             "    vec2 r = abs(vec2(q.x - q.y, q.x + q.y)) * 0.7071;",
+             "    float star = 0.020 / (q.x + 0.012) * exp(-q.y * 4.5) + 0.020 / (q.y + 0.012) * exp(-q.x * 4.5) + 0.35 * 0.020 / (r.x + 0.015) * exp(-r.y * 9.0);",
+             "    float heart = 1.6 * exp(-dot(q, q) * 160.0);",
+             "    colour = vec4(light * (star * 0.8 + heart) * fade * fade, 0.0);",
+             "}"])
+}
+
+// Two fans of laser light from above the desk, sweeping; each line ends
+// where it meets a wall.
+fn laser_vertex() : String
+{
+    String s = joined(&["#version 330 core",
+             "out vec3 light;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["void main()",
+             "{",
+             "    int line = gl_VertexID / 2;",
+             "    float end = float(gl_VertexID % 2);",
+             "    float side = (line < 16) ? -1.0 : 1.0;",
+             "    float k = (float(line % 16) - 7.5) / 7.5;",
+             "    float beat = clock.z;",
+             "    vec3 from = vec3(side * 5.4, 5.7, -8.7);",
+             "    float open_ = 0.55 + 0.30 * sin(beat * 0.3927);",
+             "    float a = k * open_ - side * (0.30 + 0.35 * sin(beat * 0.19635 + side));",
+             "    float tilt = -0.30 + 0.28 * sin(beat * 0.3927 + side * 0.8) + 0.10 * k * k * sin(beat * 0.7854);",
+             "    vec3 way = normalize(vec3(sin(a), tilt, cos(a)));",
+             "    vec3 p = from + way * to_wall(from, way) * end;",
+             "    float on = 0.35 + 0.65 * step(0.0, sin(float(line % 16) * 0.7854 * 2.0 - beat * 1.5708));",
+             "    light = mix(vec3(0.04, 1.0, 0.16), (side < 0.0) ? vec3(0.04, 1.0, 0.16) : vec3(0.10, 0.35, 1.0), step(0.0, sin(beat * 0.19635))) * levels.z * on * mix(1.6, 0.7, end);",
+             "    // A line that comes past us is cut off just before.",
+             "    float near = dot(p - eye.xyz, ahead.xyz);",
+             "    float start = dot(from - eye.xyz, ahead.xyz);",
+             "    if (near < 0.2 && start > 0.2) { p = mix(from, p, (start - 0.2) / (start - near)); }",
+             "    if (near > 0.2 && start < 0.2 && end < 0.5) { p = from; }",
+             "    gl_Position = see(p);",
+             "}"]));
+    s
+}
+
+// Light and nothing else.
+fn laser_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec3 light;",
+             "out vec4 colour;",
+             "void main() { colour = vec4(light, 1.0); }"])
+}
+
+// The picture at a quarter of its size, each pixel the mean of sixteen.
+// `reach.z` is light too weak to glow.
+fn shrink_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform sampler2D from;",
+             "uniform vec4 reach;",
+             "void main()",
+             "{",
+             "    vec3 c = 0.25 * (texture(from, uv + vec2(-reach.x, -reach.y)).rgb + texture(from, uv + vec2(reach.x, -reach.y)).rgb",
+             "                     + texture(from, uv + vec2(-reach.x, reach.y)).rgb + texture(from, uv + vec2(reach.x, reach.y)).rgb);",
+             "    colour = vec4(max(c - reach.z, 0.0), 1.0);",
+             "}"])
+}
+
+// A blur along one line: nine readings weighted as a bell curve.
+fn blur_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform sampler2D from;",
+             "uniform vec4 reach;",
+             "void main()",
+             "{",
+             "    vec4 sum = texture(from, uv) * 0.227027;",
+             "    sum += (texture(from, uv + reach.xy) + texture(from, uv - reach.xy)) * 0.1945946;",
+             "    sum += (texture(from, uv + 2.0 * reach.xy) + texture(from, uv - 2.0 * reach.xy)) * 0.1216216;",
+             "    sum += (texture(from, uv + 3.0 * reach.xy) + texture(from, uv - 3.0 * reach.xy)) * 0.054054;",
+             "    sum += (texture(from, uv + 4.0 * reach.xy) + texture(from, uv - 4.0 * reach.xy)) * 0.016216;",
+             "    colour = sum;",
+             "}"])
+}
+
+// The finished pixel: the room, the haze, the glow about what is
+// bright, and a curve like film's.
+fn finish_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform sampler2D scene;",
+             "uniform sampler2D glow;",
+             "uniform sampler2D wide_glow;",
+             "uniform sampler2D haze;",
+             "uniform vec4 fade;       // how far the picture has faded in",
+             "void main()",
+             "{",
+             "    vec4 c4 = texture(scene, uv);",
+             "    vec3 c = c4.rgb + texture(haze, uv).rgb * (1.0 - 0.85 * min(c4.a, 1.0)) + 0.40 * texture(glow, uv).rgb + 0.50 * texture(wide_glow, uv).rgb;",
+             "    vec2 off = uv - 0.5;",
+             "    c *= (1.0 - 0.9 * dot(off, off)) * fade.x;",
+             "    vec3 shown = pow(1.0 - exp(-c * 1.35), vec3(0.4545));",
+             "    float grain = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);",
+             "    colour = vec4(shown + (grain - 0.5) / 255.0, 1.0);",
+             "}"])
+}
+
+// All of them, for the tests.
+fn shaders() : Vec<String>
+{
+    Vec<String> all = Vec::new();
+    Vec::push(&mut all, whole_vertex());
+    Vec::push(&mut all, pool_fragment());
+    Vec::push(&mut all, spot_vertex());
+    Vec::push(&mut all, spot_fragment());
+    Vec::push(&mut all, room_fragment());
+    Vec::push(&mut all, pose_fragment());
+    Vec::push(&mut all, dancer_vertex());
+    Vec::push(&mut all, dancer_fragment());
+    Vec::push(&mut all, haze_fragment());
+    Vec::push(&mut all, ray_vertex());
+    Vec::push(&mut all, ray_fragment());
+    Vec::push(&mut all, glint_vertex());
+    Vec::push(&mut all, glint_fragment());
+    Vec::push(&mut all, laser_vertex());
+    Vec::push(&mut all, laser_fragment());
+    Vec::push(&mut all, shrink_fragment());
+    Vec::push(&mut all, blur_fragment());
+    Vec::push(&mut all, finish_fragment());
+    all
+}
+
+// --------------------------------------------------------------- the card
+
+// The window and its OpenGL context: C's objects, destroyed in the
+// reverse of the order they were made. Everything made on the card goes
+// with the context.
+resource struct Card
+{
+    rawptr<u8> window;
+    rawptr<u8> context;
+}
+
+fn Card::drop(ref<Card, exclusive> self)
+{
+    unsafe
+    {
+        SDL_GL_DeleteContext(self.context);
+        SDL_DestroyWindow(self.window);
+        SDL_Quit();
+    }
+}
+
+fn sdl_error() : String
+{
+    unsafe
+    {
+        if (Ok(s) = String::from_c(SDL_GetError())) { return s; }
+    }
+    String::new()
+}
+
+// A window with OpenGL 3.3 behind it, or the whole screen. `hidden` is
+// for the runs that only save a picture or check: the card works just
+// the same for a window that is never shown.
+fn Card::open(bool hidden, bool full) : Result<Card, String>
+{
+    unsafe
+    {
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) { return Err(sdl_error()); }
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        u32 flags = if (hidden) { SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN } else { SDL_WINDOW_OPENGL };
+        if (full) { flags = flags | SDL_WINDOW_FULLSCREEN_DESKTOP; }
+        rawptr<u8> window = SDL_CreateWindow(str_ptr("Disco ball"), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720, flags);
+        if (is_null(window))
+        {
+            String e = sdl_error();
+            SDL_Quit();
+            return Err(e);
+        }
+        rawptr<u8> context = SDL_GL_CreateContext(window);
+        if (is_null(context))
+        {
+            String e = sdl_error();
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return Err(e);
+        }
+        // A new picture each time the screen is ready for one, and no oftener.
+        SDL_GL_SetSwapInterval(if (hidden) { 0 } else { 1 });
+        Ok(Card { .window = window, .context = context })
+    }
+}
+
+// What the card calls itself and its OpenGL.
+fn card_name() : String
+{
+    String s = String::new();
+    unsafe
+    {
+        if (Ok(r) = String::from_c(glGetString(GL_RENDERER))) { String::append(&mut s, &r); }
+        String::append(&mut s, ", OpenGL ");
+        if (Ok(v) = String::from_c(glGetString(GL_VERSION))) { String::append(&mut s, &v); }
+    }
+    s
+}
+
+// A shader compiled by the card's driver, or what the driver said of it.
+fn shader(u32 kind, ref<String, shared> text) : Result<u32, String>
+{
+    slice<u8, shared> bytes = StringView::as_bytes(text);
+    rawptr<u8> start = rawptr_of(&bytes[0]);
+    i32 length = narrow<i32>(slice_len(bytes));
+    unsafe
+    {
+        u32 s = glCreateShader(kind);
+        glShaderSource(s, 1, rawptr_of(&start), rawptr_of(&length));
+        glCompileShader(s);
+        i32 fine = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, rawptr_of(&mut fine));
+        if (fine == 0)
+        {
+            array<u8, 2048> said = [0; 2048];
+            glGetShaderInfoLog(s, 2047, null_rawptr<i32>(), rawptr_of(&mut said[0]));
+            String e = "a shader would not compile: ";
+            if (Ok(t) = String::from_c(rawptr_of(&said[0]))) { String::append(&mut e, &t); }
+            return Err(e);
+        }
+        Ok(s)
+    }
+}
+
+// A vertex shader and a fragment shader joined into a program.
+fn program(String vertex, String fragment) : Result<u32, String>
+{
+    u32 v = shader(GL_VERTEX_SHADER, &vertex)?;
+    u32 f = shader(GL_FRAGMENT_SHADER, &fragment)?;
+    unsafe
+    {
+        u32 p = glCreateProgram();
+        glAttachShader(p, v);
+        glAttachShader(p, f);
+        glLinkProgram(p);
+        i32 fine = 0;
+        glGetProgramiv(p, GL_LINK_STATUS, rawptr_of(&mut fine));
+        if (fine == 0)
+        {
+            array<u8, 2048> said = [0; 2048];
+            glGetProgramInfoLog(p, 2047, null_rawptr<i32>(), rawptr_of(&mut said[0]));
+            String e = "a program would not link: ";
+            if (Ok(t) = String::from_c(rawptr_of(&said[0]))) { String::append(&mut e, &t); }
+            return Err(e);
+        }
+        Ok(p)
+    }
+}
+
+// Four numbers given to a program in use, under a name its shaders know.
+fn give(u32 p, str name, f64 x, f64 y, f64 z, f64 w)
+{
+    unsafe
+    {
+        glUniform4f(glGetUniformLocation(p, str_ptr(name)), to_float<f32>(x), to_float<f32>(y), to_float<f32>(z), to_float<f32>(w));
+    }
+}
+
+// Which texture unit a program reads under a name.
+fn give_unit(u32 p, str name, i32 unit)
+{
+    unsafe
+    {
+        glUniform1i(glGetUniformLocation(p, str_ptr(name)), unit);
+    }
+}
+
+// A picture on the card, w by h, of the kind `inner`, read smoothly
+// between its pixels or not.
+fn new_texture(i32 w, i32 h, u32 inner, bool smooth) : u32
+{
+    u32 t = 0;
+    unsafe
+    {
+        glGenTextures(1, rawptr_of(&mut t));
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexImage2D(GL_TEXTURE_2D, 0, narrow<i32>(inner), w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, null_rawptr<u8>());
+        i32 how = narrow<i32>(if (smooth) { GL_LINEAR } else { GL_NEAREST });
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, how);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, how);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, narrow<i32>(GL_CLAMP_TO_EDGE));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, narrow<i32>(GL_CLAMP_TO_EDGE));
+    }
+    t
+}
+
+// Something to draw into that is a texture and not the window.
+fn new_target(u32 texture) : Result<u32, String>
+{
+    u32 f = 0;
+    unsafe
+    {
+        glGenFramebuffers(1, rawptr_of(&mut f));
+        glBindFramebuffer(GL_FRAMEBUFFER, f);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            return Err("the card will not draw into a texture of floats");
+        }
+    }
+    Ok(f)
+}
+
+fn new_list() : u32
+{
+    u32 a = 0;
+    unsafe
+    {
+        glGenVertexArrays(1, rawptr_of(&mut a));
+        glBindVertexArray(a);
+    }
+    a
+}
+
+// How much is asked of the card: samples to a pixel, and the picture's
+// size in hundredths of the window's.
+struct Quality
+{
+    i32 samples;
+    i32 size;
+}
+
+const usize QUALITIES = 5;
+
+fn quality(usize i) : Quality
+{
+    array<Quality, QUALITIES> all = [Quality { .samples = 2, .size = 100 }, Quality { .samples = 2, .size = 88 },
+                                     Quality { .samples = 2, .size = 76 }, Quality { .samples = 2, .size = 62 },
+                                     Quality { .samples = 0, .size = 45 }];
+    all[i]
+}
+
+// What pictures are drawn into, all of a size that goes with the window.
+struct Plates
+{
+    i32 out_w;
+    i32 out_h;
+    i32 w;
+    i32 h;
+    array<u32, 2> solid;    // the picture with its samples, and its depths
+    u32 solid_to;
+    u32 scene;              // the picture with the samples made one
+    u32 scene_to;
+    u32 haze;
+    u32 haze_to;
+    array<u32, 2> glow;
+    array<u32, 2> glow_to;
+    array<u32, 2> wide;
+    array<u32, 2> wide_to;
+}
+
+fn Plates::new(i32 out_w, i32 out_h, Quality q) : Result<Plates, String>
+{
+    i32 w = max(out_w * q.size / 100, 16);
+    i32 h = max(out_h * q.size / 100, 16);
+    u32 scene = new_texture(w, h, GL_RGBA16F, true);
+    u32 scene_to = new_target(scene)?;
+    u32 haze = new_texture(w / 4, h / 4, GL_RGBA16F, true);
+    u32 haze_to = new_target(haze)?;
+    array<u32, 2> glow = [new_texture(w / 4, h / 4, GL_RGBA16F, true), new_texture(w / 4, h / 4, GL_RGBA16F, true)];
+    array<u32, 2> glow_to = [new_target(glow[0])?, new_target(glow[1])?];
+    array<u32, 2> wide = [new_texture(w / 16, h / 16, GL_RGBA16F, true), new_texture(w / 16, h / 16, GL_RGBA16F, true)];
+    array<u32, 2> wide_to = [new_target(wide[0])?, new_target(wide[1])?];
+    array<u32, 2> solid = [0; 2];
+    u32 solid_to = 0;
+    unsafe
+    {
+        glGenRenderbuffers(2, rawptr_of(&mut solid[0]));
+        glBindRenderbuffer(GL_RENDERBUFFER, solid[0]);
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, q.samples, GL_RGBA16F, w, h);
+        glBindRenderbuffer(GL_RENDERBUFFER, solid[1]);
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, q.samples, GL_DEPTH_COMPONENT24, w, h);
+        glGenFramebuffers(1, rawptr_of(&mut solid_to));
+        glBindFramebuffer(GL_FRAMEBUFFER, solid_to);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, solid[0]);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, solid[1]);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { return Err("the card will not draw a picture of floats with depth"); }
+    }
+    Ok(Plates { .out_w = out_w, .out_h = out_h, .w = w, .h = h, .solid = solid, .solid_to = solid_to, .scene = scene, .scene_to = scene_to, .haze = haze, .haze_to = haze_to,
+                .glow = glow, .glow_to = glow_to, .wide = wide, .wide_to = wide_to })
+}
+
+// The card's memory given back, before plates of another size are made.
+fn Plates::free(Plates p)
+{
+    array<u32, 6> textures = [p.scene, p.haze, p.glow[0], p.glow[1], p.wide[0], p.wide[1]];
+    array<u32, 7> targets = [p.solid_to, p.scene_to, p.haze_to, p.glow_to[0], p.glow_to[1], p.wide_to[0], p.wide_to[1]];
+    array<u32, 2> solid = p.solid;
+    unsafe
+    {
+        glDeleteFramebuffers(7, rawptr_of(&targets[0]));
+        glDeleteTextures(6, rawptr_of(&textures[0]));
+        glDeleteRenderbuffers(2, rawptr_of(&solid[0]));
+    }
+}
+
+// Everything of ours on the card, by the names the card gave.
+struct Gpu
+{
+    u32 spot;               // the programs
+    u32 pool;
+    u32 pose;
+    u32 room;
+    u32 dancer;
+    u32 haze;
+    u32 ray;
+    u32 glint;
+    u32 laser;
+    u32 shrink;
+    u32 blur;
+    u32 finish;
+    u32 nothing;            // a list of corners with nothing in it
+    u32 tile_at;            // the mirrors
+    u32 map;                // the light they throw on the walls
+    u32 map_to;
+    u32 pools;              // and the moving lights
+    u32 pools_to;
+    u32 poses;              // how everybody stands
+    u32 poses_to;
+}
+
+fn Gpu::new() : Result<Gpu, String>
+{
+    Vec<f32> all = mirrors_table();
+    u32 tile_at = new_texture(narrow<i32>(ACROSS), narrow<i32>(ROWS), GL_RGBA32F, false);
+    unsafe
+    {
+        glTexImage2D(GL_TEXTURE_2D, 0, narrow<i32>(GL_RGBA32F), narrow<i32>(ACROSS), narrow<i32>(ROWS), 0, GL_RGBA, GL_FLOAT,
+                     reinterpret_ptr<u8>(rawptr_of(&all[0])));
+        glEnable(GL_PROGRAM_POINT_SIZE);
+    }
+    u32 map = new_texture(MAP_W, MAP_H, GL_RGBA16F, true);
+    u32 pools = new_texture(MAP_W / 4, MAP_H / 4, GL_RGBA16F, true);
+    u32 poses = new_texture(BONES * 3, PEOPLE, GL_RGBA32F, false);
+    Gpu g = Gpu { .pool = program(whole_vertex(), pool_fragment())?, .pose = program(whole_vertex(), pose_fragment())?, .spot = program(spot_vertex(), spot_fragment())?, .room = program(whole_vertex(), room_fragment())?, .dancer = program(dancer_vertex(), dancer_fragment())?,
+                  .haze = program(whole_vertex(), haze_fragment())?, .ray = program(ray_vertex(), ray_fragment())?,
+                  .glint = program(glint_vertex(), glint_fragment())?, .laser = program(laser_vertex(), laser_fragment())?,
+                  .shrink = program(whole_vertex(), shrink_fragment())?, .blur = program(whole_vertex(), blur_fragment())?,
+                  .finish = program(whole_vertex(), finish_fragment())?, .nothing = new_list(), .tile_at = tile_at, .map = map, .map_to = new_target(map)?, .pools = pools, .pools_to = new_target(pools)?,
+                  .poses = poses, .poses_to = new_target(poses)? };
+    unsafe
+    {
+        if (glGetError() != 0) { return Err("the card refused something while being set up"); }
+    }
+    Ok(g)
+}
+
+fn bind(i32 unit, u32 texture)
+{
+    unsafe
+    {
+        glActiveTexture(GL_TEXTURE0 + narrow<u32>(unit));
+        glBindTexture(GL_TEXTURE_2D, texture);
+    }
+}
+
+// Draws into `to`, w by h, from now on.
+fn onto(u32 to, i32 w, i32 h)
+{
+    unsafe
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, to);
+        glViewport(0, 0, w, h);
+    }
+}
+
+fn draw(u32 shape, i32 count)
+{
+    unsafe { glDrawArrays(shape, 0, count); }
+}
+
+fn give_list(u32 p, str name, slice<f32, shared> v)
+{
+    unsafe { glUniform4fv(glGetUniformLocation(p, str_ptr(name)), narrow<i32>(slice_len(v) / 4), rawptr_of(&v[0])); }
+}
+
+// A program put to use, told the time, the camera and the lights.
+fn ready(u32 p, ref<Camera, shared> c, ref<Lights, shared> l, i32 high)
+{
+    unsafe { glUseProgram(p); }
+    f64 turned = turn_of(l.t);
+    give(p, "eye", c.eye.x, c.eye.y, c.eye.z, 0.0);
+    give(p, "right", c.right.x, c.right.y, c.right.z, 0.0);
+    give(p, "up", c.up.x, c.up.y, c.up.z, 0.0);
+    give(p, "ahead", c.ahead.x, c.ahead.y, c.ahead.z, 0.0);
+    give(p, "lens", c.across, c.down, (FAR + NEAR) / (FAR - NEAR), -2.0 * FAR * NEAR / (FAR - NEAR));
+    give(p, "clock", l.t, to_float<f64>(high), l.t * 2.0, 0.0);
+    give(p, "ball", cos(turned), sin(turned), 0.0, 0.0);
+    give(p, "levels", l.levels[0], l.levels[1], l.levels[2], l.levels[3]);
+    give_list(p, "pin_at", &l.pin_at);
+    give_list(p, "pin_of", &l.pin_of);
+    give_list(p, "head_at", &l.head_at);
+    give_list(p, "head_to", &l.head_to);
+    give_list(p, "head_of", &l.head_of);
+    give_unit(p, "tile_at", 0);
+    give_unit(p, "map", 1);
+    give_unit(p, "pools", 2);
+    give_unit(p, "pose", 3);
+}
+
+// One shader run over every pixel of a target w by h, reading `from`.
+fn Gpu::pass(ref<Gpu, shared> g, u32 p, u32 from, u32 to, i32 w, i32 h, f64 reach_x, f64 reach_y, f64 weak)
+{
+    onto(to, w, h);
+    unsafe { glUseProgram(p); }
+    give(p, "reach", reach_x, reach_y, weak, 0.0);
+    give_unit(p, "from", 0);
+    bind(0, from);
+    draw(GL_TRIANGLES, 3);
+}
+
+// The room under lights `l` seen by camera `c`, drawn into `target` (0
+// is the window). `people` may be left out, for `check`.
+fn Gpu::paint(ref<Gpu, shared> g, ref<Plates, shared> p, u32 target, ref<Lights, shared> l, ref<Camera, shared> c, f64 fade, bool people)
+{
+    unsafe
+    {
+        glBindVertexArray(g.nothing);
+        glDisable(GL_BLEND);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_ALWAYS);
+        glDepthMask(1);
+    }
+    bind(0, g.tile_at);
+
+    // First the map of what the ball throws where.
+    onto(g.map_to, MAP_W, MAP_H);
+    bind(3, 0);
+    bind(2, 0);
+    bind(1, 0);
+    bind(0, g.tile_at);
+    unsafe
+    {
+        glDisable(GL_DEPTH_TEST);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
+    }
+    ready(g.spot, c, l, p.h);
+    unsafe
+    {
+        glDrawArraysInstanced(GL_TRIANGLES, 0, narrow<i32>(ROWS * 80 * PINS * 6), 2);
+        glDisable(GL_BLEND);
+    }
+    onto(g.pools_to, MAP_W / 4, MAP_H / 4);
+    ready(g.pool, c, l, p.h);
+    draw(GL_TRIANGLES, 3);
+    onto(g.poses_to, BONES * 3, PEOPLE);
+    ready(g.pose, c, l, p.h);
+    give_list(g.pose, "order", &nearest_first(c.eye));
+    give(g.pose, "upside", 1.0, to_float<f64>(PEOPLE), 0.0, 0.0);
+    draw(GL_TRIANGLES, 3);
+    unsafe { glEnable(GL_DEPTH_TEST); }
+    bind(3, g.poses);
+    bind(2, g.pools);
+    bind(1, g.map);
+
+    // The room, with how far off everything in it is.
+    onto(p.solid_to, p.w, p.h);
+    ready(g.room, c, l, p.h);
+    draw(GL_TRIANGLES, 3);
+
+    if (people)
+    {
+        ready(g.dancer, c, l, p.h);
+        // First as the floor shows them: through the floor, so against no
+        // depth but one another's, and only lightly there.
+        unsafe
+        {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+            glDepthMask(0);
+        }
+        give(g.dancer, "upside", -1.0, to_float<f64>(PEOPLE), 0.0, 0.0);
+        unsafe { glDrawArraysInstanced(GL_TRIANGLES, 0, BONES * CORNERS, PEOPLE); }
+        unsafe
+        {
+            glDisable(GL_BLEND);
+            glDepthMask(1);
+            glDepthFunc(GL_LESS);
+        }
+        give(g.dancer, "upside", 1.0, to_float<f64>(PEOPLE), 0.0, 0.0);
+        unsafe { glDrawArraysInstanced(GL_TRIANGLES, 0, BONES * CORNERS, PEOPLE); }
+    }
+
+    // What only adds light.
+    unsafe
+    {
+        glDepthFunc(GL_LESS);
+        glDepthMask(0);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        glEnable(GL_LINE_SMOOTH);
+    }
+    if (l.levels[2] > 0.01)
+    {
+        ready(g.laser, c, l, p.h);
+        draw(GL_LINES, 64);
+    }
+    unsafe { glBlendFunc(GL_ONE, GL_ONE); }
+    ready(g.glint, c, l, p.h);
+    draw(GL_POINTS, narrow<i32>(ROWS * 80 * PINS));
+    unsafe
+    {
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(1);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, p.solid_to);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, p.scene_to);
+        glDisable(GL_BLEND);
+        glBlitFramebuffer(0, 0, p.w, p.h, 0, 0, p.w, p.h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+
+    // The haze and the ball's beams in it, a quarter the size.
+    i32 qw = p.w / 4;
+    i32 qh = p.h / 4;
+    onto(p.haze_to, qw, qh);
+    ready(g.haze, c, l, p.h);
+    draw(GL_TRIANGLES, 3);
+    unsafe { glEnable(GL_BLEND); }
+    ready(g.ray, c, l, p.h);
+    draw(GL_TRIANGLES, narrow<i32>(ROWS * 80 * PINS * 6));
+    unsafe { glDisable(GL_BLEND); }
+
+    // The glow, a quarter the size, and the wide glow, a sixteenth.
+    i32 ew = p.w / 16;
+    i32 eh = p.h / 16;
+    f64 qx = 1.0 / to_float<f64>(qw);
+    f64 qy = 1.0 / to_float<f64>(qh);
+    f64 ex = 1.0 / to_float<f64>(ew);
+    f64 ey = 1.0 / to_float<f64>(eh);
+    Gpu::pass(g, g.shrink, p.scene, p.glow_to[0], qw, qh, qx * 0.25, qy * 0.25, 0.10);
+    Gpu::pass(g, g.blur, p.glow[0], p.glow_to[1], qw, qh, qx, 0.0, 0.0);
+    Gpu::pass(g, g.blur, p.glow[1], p.glow_to[0], qw, qh, 0.0, qy, 0.0);
+    Gpu::pass(g, g.shrink, p.glow[0], p.wide_to[0], ew, eh, qx, qy, 0.0);
+    Gpu::pass(g, g.blur, p.wide[0], p.wide_to[1], ew, eh, ex, 0.0, 0.0);
+    Gpu::pass(g, g.blur, p.wide[1], p.wide_to[0], ew, eh, 0.0, ey, 0.0);
+
+    onto(target, p.out_w, p.out_h);
+    unsafe { glUseProgram(g.finish); }
+    give(g.finish, "fade", fade, 0.0, 0.0, 0.0);
+    give_unit(g.finish, "scene", 0);
+    give_unit(g.finish, "glow", 1);
+    give_unit(g.finish, "wide_glow", 2);
+    give_unit(g.finish, "haze", 3);
+    bind(3, p.haze);
+    bind(2, p.wide[0]);
+    bind(1, p.glow[0]);
+    bind(0, p.scene);
+    draw(GL_TRIANGLES, 3);
+}
+
+// Waits until the card has done all it was asked, asleep: OpenGL's own
+// call for this keeps a processor spinning with some drivers.
+fn settle()
+{
+    unsafe
+    {
+        rawptr<u8> fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (is_null(fence)) { return; }
+        while (glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0) == GL_TIMEOUT_EXPIRED) { sleep_ms(1); }
+        glDeleteSync(fence);
+    }
+}
+
+// A picture fetched back from `target`, w by h, top row first, a pixel
+// as 0xFFRRGGBB.
+fn fetch(u32 target, usize w, usize h) : Vec<u32>
+{
+    Vec<u8> bytes = Vec::filled(w * h * 4, 0: u8);
+    unsafe
+    {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, target);
+        glReadPixels(0, 0, narrow<i32>(w), narrow<i32>(h), GL_RGBA, GL_UNSIGNED_BYTE, rawptr_of(&mut bytes[0]));
+    }
+    Vec<u32> px = Vec::filled(w * h, 0: u32);
+    slice<u8, shared> from = &bytes;
+    slice<u32, exclusive> to = &mut px;
+    foreach (y in 0..h)
+    {
+        // The card's first row is the bottom one.
+        usize row = (h - 1 - y) * w * 4;
+        foreach (x in 0..w)
+        {
+            usize at = row + x * 4;
+            to[y * w + x] = 0xFF000000 | (widen<u32>(from[at]) << 16) | (widen<u32>(from[at + 1]) << 8) | widen<u32>(from[at + 2]);
+        }
+    }
+    px
+}
+
+// A picture as a binary PPM file: a short text header, then red, green
+// and blue for each pixel.
+fn ppm(slice<u32, shared> px, usize w) : Vec<u8>
+{
+    String head = String::new();
+    String::appendf(&mut head, "P6\n%d %d\n255\n", w, slice_len(px) / w);
+    Vec<u8> out = Vec::from_slice(StringView::as_bytes(&head));
+    foreach (p in px)
+    {
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 16));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 8));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p));
+    }
+    out
+}
+
+fn save(StringView path, slice<u32, shared> px, usize w) : Result<void, FileError>
+{
+    File f = File::create(path)?;
+    File::write(&mut f, &ppm(px, w))?;
+    File::close(f)
+}
+
+// ------------------------------------------------------------- the program
+
+enum Input
+{
+    Leave,
+    Key(i32),
+    Other,
+}
+
+// What an SDL_Event's bytes say: its kind in the first four; for a key,
+// whether it is only being held down at byte 13 and its code at byte 20.
+fn decode(slice<u8, shared> e) : Input
+{
+    u32 kind = read_le<u32>(e, 0);
+    if (kind == SDL_QUIT) { return Input::Leave; }
+    if (kind == SDL_KEYDOWN && e[13] == 0) { return Input::Key(read_le<i32>(e, 20)); }
+    Input::Other
+}
+
+fn next_input() : Option<Input>
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    i32 got = 0;
+    unsafe
+    {
+        got = SDL_PollEvent(reinterpret_ptr<u8>(rawptr_of(&mut e)));
+    }
+    if (got == 0) { return None; }
+    Some(decode(&e))
+}
+
+fn arg_number(usize i, f64 otherwise) : f64
+{
+    if (i < arg_count())
+    {
+        if (Ok(text) = arg(i))
+        {
+            if (Ok(n) = StringView::parse<f64>(&text)) { return n; }
+        }
+    }
+    otherwise
+}
+
+// Leaves with a message if there is no window, no card, or a card that
+// cannot do this.
+fn need<T>(Result<T, String> r) : T
+{
+    match (r)
+    {
+        Ok(x) : x,
+        Err(e) : {
+            eprintf("discoball: %s\n", &e);
+            exit(1)
+        },
+    }
+}
+
+// The start of the next stay, for something that stays `each` seconds.
+fn next_way(f64 show, f64 each) : f64
+{
+    (floor(show / each) + 1.0) * each
+}
+
+// Whether the last pictures came too slowly, `ns` for `n` of them, for a
+// screen that shows sixty a second: more than a quarter late on average.
+fn too_slow(u64 ns, u64 n) : bool
+{
+    n > 0 && ns / n > 20800000
+}
+
+fn shot(f64 t, StringView path, i32 w, i32 h)
+{
+    Card card = need(Card::open(true, false));
+    Gpu g = need(Gpu::new());
+    Plates p = need(Plates::new(w, h, quality(0)));
+    u32 done = new_texture(w, h, GL_RGBA8, false);
+    u32 done_to = need(new_target(done));
+    Lights l = Lights::at(t, t);
+    Camera c = Camera::at(t, t, to_float<f64>(w) / to_float<f64>(h));
+    Gpu::paint(&g, &p, done_to, &l, &c, 1.0, true);
+    if (Err(e) = save(path, &fetch(done_to, narrow<usize>(w), narrow<usize>(h)), narrow<usize>(w)))
+    {
+        eprintf("discoball: %s: %s\n", path, FileError::text(&e));
+        exit(1);
+    }
+}
+
+// `./discoball film SECONDS`: the show from its beginning, sixty pictures to
+// the second however long each takes to draw, for a program that makes
+// video of them. They go to standard output, 1920 by 1080, four bytes to
+// a pixel, red first, the bottom row first; film.sh says the rest.
+fn film(f64 seconds)
+{
+    if (terminal())
+    {
+        eprintf("discoball: film writes pictures for another program to read: see film.sh\n");
+        exit(1);
+    }
+    Card card = need(Card::open(true, false));
+    Gpu g = need(Gpu::new());
+    Plates p = need(Plates::new(1920, 1080, Quality { .samples = 4, .size = 100 }));
+    u32 done = new_texture(1920, 1080, GL_RGBA8, false);
+    u32 done_to = need(new_target(done));
+    usize size = 1920 * 1080 * 4;
+    Vec<u8> bytes = Vec::filled(size, 0: u8);
+    foreach (n in 0..to_int<usize>(floor(seconds * 60.0)))
+    {
+        f64 t = to_float<f64>(n) / 60.0;
+        Camera c = Camera::at(t, t, 1920.0 / 1080.0);
+        Gpu::paint(&g, &p, done_to, &Lights::at(t, t), &c, clamp(t / 2.5, 0.0, 1.0), true);
+        unsafe
+        {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, done_to);
+            glReadPixels(0, 0, 1920, 1080, GL_RGBA, GL_UNSIGNED_BYTE, rawptr_of(&mut bytes[0]));
+        }
+        usize sent = 0;
+        while (sent < size)
+        {
+            isize wrote = 0;
+            unsafe { wrote = stdout_write(rawptr_of(&bytes[sent]), size - sent); }
+            if (wrote <= 0)
+            {
+                eprintf("discoball: the pictures are no longer being read\n");
+                exit(1);
+            }
+            sent += narrow<usize>(wrote);
+        }
+    }
+}
+
+// Whether standard output is a terminal, which pictures would only upset.
+fn terminal() : bool
+{
+    i32 yes = 0;
+    unsafe { yes = isatty(1); }
+    yes != 0
+}
+
+fn brightness(u32 p) : u32
+{
+    ((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255)
+}
+
+// How bright the picture is at most within `r` pixels of a place.
+fn near_by(slice<u32, shared> px, P3 s, i32 r) : u32
+{
+    u32 most = 0;
+    i32 x = to_int<i32>(s.x);
+    i32 y = to_int<i32>(s.y);
+    foreach (dy in 0 - r..r + 1)
+    {
+        foreach (dx in 0 - r..r + 1) { most = max(most, brightness(px[narrow<usize>((y + dy) * 1920 + x + dx)])); }
+    }
+    most
+}
+
+// `./discoball check`: the card asked for pictures nobody sees. Whether
+// the spots of light are where CobaltC, following each lamp's light from
+// each mirror to the wall, says they land, and not between; and how long
+// every way of lighting takes at each quality.
+fn check() : bool
+{
+    Card card = need(Card::open(true, false));
+    Gpu g = need(Gpu::new());
+    settle();
+    printf("card: %s\n", &card_name());
+    bool good = true;
+    i32 w = 1920;
+    i32 h = 1080;
+    u32 done = new_texture(w, h, GL_RGBA8, false);
+    u32 done_to = need(new_target(done));
+    Vec<f32> table = mirrors_table();
+    usize many = 0;
+    foreach (row in 0..ROWS) { many += mirrors_in(row); }
+    usize right = 0;
+    usize seen = 0;
+    usize dark_right = 0;
+    usize dark_seen = 0;
+    {
+        Plates p = need(Plates::new(w, h, quality(0)));
+        foreach (n in 0..3)
+        {
+            // The ball alone, with nobody there, against the same with its lamps out.
+            f64 t = 3.0 + 40.0 * to_float<f64>(n);
+            Lights l = Lights::at(t, 3.0);
+            Camera c = Camera::at(t, 40.0, 1920.0 / 1080.0);
+            Gpu::paint(&g, &p, done_to, &l, &c, 1.0, false);
+            Vec<u32> lit = fetch(done_to, 1920, 1080);
+            Lights out = l;
+            out.pin_of = [0.0; 12];
+            Gpu::paint(&g, &p, done_to, &out, &c, 1.0, false);
+            Vec<u32> unlit = fetch(done_to, 1920, 1080);
+            Vec<P3> places = Vec::new();
+            foreach (row in 0..ROWS)
+            {
+                foreach (col in 0..mirrors_in(row))
+                {
+                    foreach (pin in 0..PINS)
+                    {
+                        if (Some(at) = lands(pin_place(pin), facing(&table, row, col, turn_of(t))))
+                        {
+                            // On the walls, in the picture, clear of the desk and the ball.
+                            if (at.y < 2.5 || at.y > 6.9) { continue; }
+                            P3 s = Camera::see(&c, at, 1920.0, 1080.0);
+                            if (s.z < 0.5 || s.x < 20.0 || s.y < 20.0 || s.x > 1900.0 || s.y > 1060.0) { continue; }
+                            P3 b = Camera::see(&c, middle(), 1920.0, 1080.0);
+                            f64 wide = 1.35 * BALL_R / b.z * c.down * 540.0;
+                            if ((s.x - b.x) * (s.x - b.x) + (s.y - b.y) * (s.y - b.y) < wide * wide) { continue; }
+                            Vec::push(&mut places, s);
+                        }
+                    }
+                }
+            }
+            foreach (s in &places)
+            {
+                seen += 1;
+                if (near_by(&lit, *s, 2) > near_by(&unlit, *s, 2) + 60) { right += 1; }
+            }
+            // Places well away from all of them stay darker than the spots.
+            foreach (gy in 0..40)
+            {
+                foreach (gx in 0..70)
+                {
+                    P3 q = p3(30.0 + 27.0 * to_float<f64>(gx), 30.0 + 13.0 * to_float<f64>(gy), 0.0);
+                    f64 close = 1.0e9;
+                    foreach (s in &places) { close = min(close, (s.x - q.x) * (s.x - q.x) + (s.y - q.y) * (s.y - q.y)); }
+                    if (close < 34.0 * 34.0 || close > 60.0 * 60.0) { continue; }
+                    dark_seen += 1;
+                    if (near_by(&lit, q, 0) < near_by(&unlit, q, 0) + 150) { dark_right += 1; }
+                }
+            }
+        }
+        Plates::free(p);
+    }
+    printf("%d mirrors; of %d spots followed to a wall %d are bright there; of %d places between, %d are not\n", many, seen, right, dark_seen, dark_right);
+    if (seen < 300 || right * 100 < seen * 90 || dark_seen < 100 || dark_right * 100 < dark_seen * 90) { good = false; }
+
+    foreach (i in 0..QUALITIES)
+    {
+        Quality q = quality(i);
+        Plates p = need(Plates::new(w, h, q));
+        printf("%d samples, %3d%% of the size, ms a picture:", q.samples, q.size);
+        foreach (way in 0..LOOKS)
+        {
+            f64 show = LOOK * to_float<f64>(way) + 5.0;
+            Camera c = Camera::at(show, STAY * to_float<f64>(way) + 3.0, 1920.0 / 1080.0);
+            Lights l = Lights::at(show, show);
+            Gpu::paint(&g, &p, done_to, &l, &c, 1.0, true);
+            settle();
+            u64 began = monotonic_ns();
+            foreach (n in 0..20)
+            {
+                Lights now = Lights::at(show + to_float<f64>(n) / 60.0, show);
+                Gpu::paint(&g, &p, done_to, &now, &c, 1.0, true);
+            }
+            settle();
+            printf(" %5.1f", to_float<f64>(monotonic_ns() - began) / 2.0e7);
+        }
+        printf("\n");
+        Plates::free(p);
+    }
+    unsafe
+    {
+        u32 e = glGetError();
+        if (e != 0)
+        {
+            printf("the card reported error 0x%x\n", e);
+            good = false;
+        }
+    }
+    printf("%s\n", if (good) { "all agreed" } else { "SOMETHING DID NOT AGREE" });
+    good
+}
+
+// The size of what is drawn in the window.
+fn Card::size(ref<Card, shared> c) : array<i32, 2>
+{
+    i32 w = 0;
+    i32 h = 0;
+    unsafe { SDL_GL_GetDrawableSize(c.window, rawptr_of(&mut w), rawptr_of(&mut h)); }
+    [max(w, 16), max(h, 16)]
+}
+
+fn main()
+{
+    bool full = true;
+    if (arg_count() > 0)
+    {
+        if (Ok(word) = arg(0))
+        {
+            if (word == "check")
+            {
+                if (!check()) { exit(1); }
+                return;
+            }
+            if (word == "shot" && arg_count() > 2)
+            {
+                if (Ok(path) = arg(2))
+                {
+                    shot(arg_number(1, 20.0), &path, to_int<i32>(clamp(arg_number(3, 1920.0), 64.0, 4096.0)),
+                         to_int<i32>(clamp(arg_number(4, 1080.0), 64.0, 4096.0)));
+                }
+                return;
+            }
+            if (word == "film")
+            {
+                film(clamp(arg_number(1, 180.0), 1.0, 3600.0));
+                return;
+            }
+            if (word == "window") { full = false; }
+            else
+            {
+                eprintf("usage: discoball [window | check | shot SECONDS FILE.ppm [WIDTH HEIGHT] | film SECONDS]\n");
+                exit(1);
+            }
+        }
+    }
+
+    Card card = need(Card::open(false, full));
+    unsafe { SDL_ShowCursor(if (full) { 0 } else { 1 }); }
+    Gpu g = need(Gpu::new());
+    usize level = 0;
+    array<i32, 2> size = Card::size(&card);
+    Plates plates = need(Plates::new(size[0], size[1], quality(level)));
+
+    f64 t = 0.0;
+    f64 show = 0.0;
+    f64 walk = 0.0;
+    bool paused = false;
+    bool leaving = false;
+    u64 last = monotonic_ns();
+    u64 slow_ns = 0;            // how long the last pictures took, and how many
+    u64 slow_n = 0;
+    u64 settling = 30;          // pictures not counted, after a change
+    while (!leaving)
+    {
+        while (Some(input) = next_input())
+        {
+            match (input)
+            {
+                Input::Leave : { leaving = true; },
+                Input::Key(key) : {
+                    if (key == KEY_ESC || key == KEY_Q) { leaving = true; }
+                    else if (key == KEY_SPACE) { show = next_way(show, LOOK); }
+                    else if (key == KEY_C) { walk = max(next_way(walk, STAY) - 6.0, walk); }
+                    else if (key == KEY_P) { paused = !paused; }
+                    else if (key == KEY_F)
+                    {
+                        full = !full;
+                        unsafe
+                        {
+                            SDL_SetWindowFullscreen(card.window, if (full) { SDL_WINDOW_FULLSCREEN_DESKTOP } else { 0 });
+                            SDL_ShowCursor(if (full) { 0 } else { 1 });
+                        }
+                    }
+                },
+                Input::Other : {},
+            }
+        }
+        u64 now = monotonic_ns();
+        u64 took = now - last;
+        last = now;
+        f64 seconds = min(to_float<f64>(took) / 1.0e9, 0.1);
+        if (!paused)
+        {
+            t += seconds;
+            show += seconds;
+            walk += seconds;
+        }
+
+        // Ninety pictures at a time: if they came late, ask less.
+        if (settling > 0) { settling -= 1; }
+        else
+        {
+            slow_ns += took;
+            slow_n += 1;
+        }
+        bool again = false;
+        if (slow_n >= 90)
+        {
+            if (too_slow(slow_ns, slow_n) && level + 1 < QUALITIES)
+            {
+                level += 1;
+                again = true;
+            }
+            slow_ns = 0;
+            slow_n = 0;
+        }
+        array<i32, 2> is_now = Card::size(&card);
+        if (is_now[0] != plates.out_w || is_now[1] != plates.out_h) { again = true; }
+        if (again)
+        {
+            Plates::free(plates);
+            plates = need(Plates::new(is_now[0], is_now[1], quality(level)));
+            settling = 30;
+            slow_ns = 0;
+            slow_n = 0;
+        }
+
+        Lights l = Lights::at(t, show);
+        Camera c = Camera::at(t, walk, to_float<f64>(plates.out_w) / to_float<f64>(plates.out_h));
+        Gpu::paint(&g, &plates, 0, &l, &c, clamp(t / 2.5, 0.0, 1.0), true);
+        unsafe { SDL_GL_SwapWindow(card.window); }
+    }
+    printf("%d by %d, at the end %d samples and %d%% of the size\n", plates.out_w, plates.out_h, quality(level).samples, quality(level).size);
+}
+
+// ------------------------------------------------------------------ tests
+
+unittest "the ball is some two thousand mirrors, each facing out and nearly true"
+{
+    Vec<f32> table = mirrors_table();
+    usize many = 0;
+    foreach (row in 0..ROWS)
+    {
+        usize n = mirrors_in(row);
+        assert(n >= 3 && n <= 80 && n < ACROSS && n == mirrors_in(ROWS - 1 - row));
+        assert(to_float<f64>(table[(row * ACROSS + ACROSS - 1) * 4]) == to_float<f64>(n));
+        many += n;
+        foreach (col in 0..n)
+        {
+            P3 f = facing(&table, row, col, 0.0);
+            assert(abs(dot(f, f) - 1.0) < 1.0e-6);
+            f64 up = ((to_float<f64>(row) + 0.5) / to_float<f64>(ROWS) - 0.5) * PI;
+            f64 round = (to_float<f64>(col) + 0.5) / to_float<f64>(n) * 2.0 * PI;
+            P3 clean = p3(cos(up) * cos(round), sin(up), cos(up) * sin(round));
+            assert(dot(f, clean) > cos(0.0125), "row %d, mirror %d", row, col);
+        }
+    }
+    assert(many > 1800 && many < 2200, "%d", many);
+}
+
+unittest "a mirror throws light by the law of reflection, onto a wall"
+{
+    Vec<f32> table = mirrors_table();
+    usize thrown = 0;
+    foreach (row in 0..ROWS)
+    {
+        foreach (col in 0..mirrors_in(row))
+        {
+            P3 face = facing(&table, row, col, 1.234);
+            foreach (pin in 0..PINS)
+            {
+                P3 lamp = pin_place(pin);
+                if (Some(at) = lands(lamp, face))
+                {
+                    thrown += 1;
+                    P3 from = plus(middle(), times(face, BALL_R));
+                    P3 half_way = unit(plus(unit(minus(lamp, from)), unit(minus(at, from))));
+                    assert(dot(half_way, face) > 1.0 - 1.0e-6);
+                    f64 wall = min(min(ROOM_X - abs(at.x), ROOM_X - abs(at.z)), min(at.y, ROOM_Y - at.y));
+                    assert(abs(wall) < 1.0e-9, "%f %f %f", at.x, at.y, at.z);
+                }
+            }
+        }
+    }
+    // A lamp lights a little less than half of the ball.
+    assert(thrown > 2000 && thrown < 3000, "%d", thrown);
+}
+
+unittest "the ball turns evenly and comes round to where it was"
+{
+    assert(turn_of(0.0) == 0.0);
+    foreach (n in 0..1000)
+    {
+        f64 t = to_float<f64>(n) * 0.37;
+        f64 step = turn_of(t + 0.1) - turn_of(t);
+        if (step < 0.0) { step += 2.0 * PI; }
+        assert(abs(step - 0.1 * 0.030 * 2.0 * PI) < 1.0e-9);
+    }
+}
+
+unittest "the lights change without a jump, and never much faster than twice a second"
+{
+    Lights last = Lights::at(0.0, 0.0);
+    foreach (n in 1..12000)
+    {
+        f64 t = to_float<f64>(n) / 60.0;
+        Lights l = Lights::at(t, t);
+        foreach (i in 0..4: usize) { assert(abs(l.levels[i] - last.levels[i]) < 0.02 && l.levels[i] >= 0.0 && l.levels[i] <= 1.0); }
+        foreach (i in 0..12: usize) { assert(abs(to_float<f64>(l.pin_of[i]) - to_float<f64>(last.pin_of[i])) < 0.02); }
+        foreach (i in 0..HEADS)
+        {
+            P3 a = p3(to_float<f64>(l.head_to[i * 4]), to_float<f64>(l.head_to[i * 4 + 1]), to_float<f64>(l.head_to[i * 4 + 2]));
+            P3 b = p3(to_float<f64>(last.head_to[i * 4]), to_float<f64>(last.head_to[i * 4 + 1]), to_float<f64>(last.head_to[i * 4 + 2]));
+            assert(abs(dot(a, a) - 1.0) < 1.0e-5 && dot(a, b) > 0.998, "light %d jumps at %f", i, t);
+            assert(l.head_of[i * 4] >= 0.0 && l.head_of[i * 4] <= 1.0);
+        }
+        last = l;
+    }
+}
+
+unittest "the lights come round again after their last way, and the keys go on by whole stays"
+{
+    Lights a = Lights::at(7.0, 3.0);
+    Lights b = Lights::at(7.0, 3.0 + LOOK * to_float<f64>(LOOKS));
+    foreach (i in 0..4: usize) { assert(abs(a.levels[i] - b.levels[i]) < 1.0e-12); }
+    assert(next_way(0.0, LOOK) == LOOK && next_way(LOOK, LOOK) == 2.0 * LOOK && next_way(17.9, STAY) == STAY);
+}
+
+unittest "the camera stays in the room, out of the ball and off the walls, and never jumps"
+{
+    foreach (shape in [16.0 / 9.0, 1.0, 2.4])
+    {
+        Camera last = Camera::at(0.0, 0.0, shape);
+        foreach (n in 1..12000)
+        {
+            f64 t = to_float<f64>(n) / 60.0;
+            Camera c = Camera::at(t, t, shape);
+            assert(abs(c.eye.x) < 8.5 && abs(c.eye.z) < 8.5 && c.eye.y > 0.9 && c.eye.y < 4.5);
+            P3 off = minus(c.eye, middle());
+            assert(dot(off, off) > 9.0);
+            P3 moved = minus(c.eye, last.eye);
+            assert(dot(moved, moved) < 0.0009 && dot(c.ahead, last.ahead) > 0.9998, "at %f", t);
+            assert(abs(dot(c.right, c.up)) < 1.0e-9 && abs(dot(c.up, c.ahead)) < 1.0e-9 && c.up.y > 0.8);
+            // The ball's middle is always in the picture.
+            P3 s = Camera::see(&c, middle(), 1000.0 * shape, 1000.0);
+            assert(s.z > 0.0 && s.x > 0.0 && s.x < 1000.0 * shape && s.y > 0.0 && s.y < 1000.0, "at %f: %f %f", t, s.x, s.y);
+            last = c;
+        }
+    }
+}
+
+unittest "everybody is drawn once, the nearest first"
+{
+    foreach (n in 0..50)
+    {
+        P3 eye = Camera::at(to_float<f64>(n) * 3.1, to_float<f64>(n) * 3.1, 1.7).eye;
+        array<f32, 36> order = nearest_first(eye);
+        array<bool, 36> had = [false; 36];
+        f64 last = 0.0;
+        foreach (i in 0..PEOPLE_N)
+        {
+            usize who = to_int<usize>(to_float<f64>(order[i]));
+            assert(!had[who]);
+            had[who] = true;
+            P3 to = minus(spot_of(who), eye);
+            f64 d = to.x * to.x + to.z * to.z;
+            assert(d >= last);
+            last = d;
+        }
+    }
+}
+
+unittest "slowness is judged by the average, and each quality asks less"
+{
+    assert(!too_slow(16666667 * 90, 90) && too_slow(33333333 * 90, 90) && !too_slow(0, 0));
+    foreach (i in 1..QUALITIES)
+    {
+        Quality a = quality(i - 1);
+        Quality b = quality(i);
+        assert(b.size < a.size && b.samples <= a.samples);
+    }
+}
+
+unittest "a key counts once however long it is held"
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    e[1] = 3;
+    e[20] = 32;
+    if (Input::Key(k) = decode(&e)) { assert(k == KEY_SPACE); } else { assert(false); }
+    e[13] = 1;
+    if (Input::Key(k) = decode(&e)) { assert(false); }
+    e[0] = 0;
+    e[1] = 1;
+    if (Input::Leave = decode(&e)) { return; }
+    assert(false);
+}
+
+unittest "every shader begins with its version and ends whole"
+{
+    Vec<String> all = shaders();
+    assert(Vec::len(&all) == 18);
+    foreach (s in &all) { assert(StringView::starts_with(s, "#version 330 core\n") && StringView::ends_with(s, "}\n") && !StringView::contains(s, "#common")); }
+}

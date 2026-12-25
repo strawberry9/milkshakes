@@ -1,0 +1,2377 @@
+// xmastree.cb -- a Christmas tree with lights, full screen, to leave
+// running. It stands in the snow at night, with glass balls, parcels, a
+// snowman and a turning star, under northern lights and a moon. Snow
+// falls, the camera walks slowly round, and the lamps go through six
+// ways of being lit, melting from one into the next.
+//
+// The graphics card does the work, through OpenGL shaders. The
+// processor, in CobaltC, builds the tree once: some 350,000
+// fir needles, each told which two lamps are nearest to it. It
+// sends that to the card and from then on gives it, for each picture,
+// the time and where the camera is: a few dozen numbers. On the card
+//
+//   the lamps' colours are worked out into a small picture, a pixel to
+//   a lamp, which every other shader reads: so the needles, the balls,
+//   the snow on the ground and the falling flakes all take their light
+//   from the lamps as they are at that moment;
+//   the needles sway, the star turns, and a snowflake's place comes
+//   from its number and the time alone;
+//   the sky is drawn a pixel at a time, and the bright parts of the
+//   picture are blurred twice for the glow.
+//
+// If the card cannot keep up, the program notices and asks less of it:
+// first smoothing edges with fewer samples, then making a smaller
+// picture and stretching it.
+//
+//     cobc -o xmastree xmastree.cb       (needs SDL2's and OpenGL's
+//                                         libraries, and a card with OpenGL 3.3)
+//     ./xmastree                  full screen
+//     ./xmastree window           in a window of 1280 by 720
+//     ./xmastree shot 20 a.ppm    the picture 20 seconds in, 1920 by
+//                                 1080, saved with no window shown
+//     ./xmastree film 60          a minute of it, as pictures for film.sh
+//     ./xmastree check            the card's work checked and timed
+//
+//     space        the next way of lighting the lamps
+//     f            full screen or window
+//     p            pause
+//     esc, q       leave
+
+import std;
+
+// The libraries, by the paths Debian and Ubuntu give them. libGL here
+// is the dispatcher (libglvnd) that passes each call to the driver of
+// whichever card is in use.
+extern "/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0";
+extern "/usr/lib/x86_64-linux-gnu/libGL.so.1";
+
+unsafe extern fn isatty(i32 file) : i32;
+unsafe extern fn SDL_Init(u32 flags) : i32;
+unsafe extern fn SDL_Quit();
+unsafe extern fn SDL_GetError() : rawptr<u8>;
+unsafe extern fn SDL_CreateWindow(rawptr<u8> title, i32 x, i32 y, i32 w, i32 h, u32 flags) : rawptr<u8>;
+unsafe extern fn SDL_DestroyWindow(rawptr<u8> window);
+unsafe extern fn SDL_SetWindowFullscreen(rawptr<u8> window, u32 flags) : i32;
+unsafe extern fn SDL_ShowCursor(i32 shown) : i32;
+unsafe extern fn SDL_PollEvent(rawptr<u8> event) : i32;
+unsafe extern fn SDL_GL_SetAttribute(i32 which, i32 value) : i32;
+unsafe extern fn SDL_GL_CreateContext(rawptr<u8> window) : rawptr<u8>;
+unsafe extern fn SDL_GL_DeleteContext(rawptr<u8> context);
+unsafe extern fn SDL_GL_SetSwapInterval(i32 interval) : i32;
+unsafe extern fn SDL_GL_SwapWindow(rawptr<u8> window);
+unsafe extern fn SDL_GL_GetDrawableSize(rawptr<u8> window, rawptr<i32> w, rawptr<i32> h);
+
+// OpenGL. Names of things on the card (shaders, buffers, textures) are
+// small numbers the card gives out.
+unsafe extern fn glGetError() : u32;
+unsafe extern fn glGetString(u32 which) : rawptr<u8>;
+unsafe extern fn glCreateShader(u32 kind) : u32;
+unsafe extern fn glShaderSource(u32 shader, i32 count, rawptr<rawptr<u8>> texts, rawptr<i32> lengths);
+unsafe extern fn glCompileShader(u32 shader);
+unsafe extern fn glGetShaderiv(u32 shader, u32 which, rawptr<i32> out);
+unsafe extern fn glGetShaderInfoLog(u32 shader, i32 room, rawptr<i32> length, rawptr<u8> out);
+unsafe extern fn glCreateProgram() : u32;
+unsafe extern fn glAttachShader(u32 program, u32 shader);
+unsafe extern fn glLinkProgram(u32 program);
+unsafe extern fn glGetProgramiv(u32 program, u32 which, rawptr<i32> out);
+unsafe extern fn glGetProgramInfoLog(u32 program, i32 room, rawptr<i32> length, rawptr<u8> out);
+unsafe extern fn glUseProgram(u32 program);
+unsafe extern fn glGetUniformLocation(u32 program, rawptr<u8> name) : i32;
+unsafe extern fn glUniform1i(i32 at, i32 x);
+unsafe extern fn glUniform4f(i32 at, f32 x, f32 y, f32 z, f32 w);
+unsafe extern fn glGenBuffers(i32 n, rawptr<u32> out);
+unsafe extern fn glBindBuffer(u32 target, u32 buffer);
+unsafe extern fn glBufferData(u32 target, i64 bytes, rawptr<u8> data, u32 usage);
+unsafe extern fn glGenVertexArrays(i32 n, rawptr<u32> out);
+unsafe extern fn glBindVertexArray(u32 list);
+unsafe extern fn glEnableVertexAttribArray(u32 index);
+unsafe extern fn glVertexAttribPointer(u32 index, i32 size, u32 kind, u8 normalised, i32 stride, rawptr<u8> offset);
+unsafe extern fn glDrawArrays(u32 mode, i32 first, i32 count);
+unsafe extern fn glEnable(u32 what);
+unsafe extern fn glDisable(u32 what);
+unsafe extern fn glDepthMask(u8 written);
+unsafe extern fn glBlendFunc(u32 source, u32 target);
+unsafe extern fn glGenTextures(i32 n, rawptr<u32> out);
+unsafe extern fn glDeleteTextures(i32 n, rawptr<u32> names);
+unsafe extern fn glBindTexture(u32 target, u32 texture);
+unsafe extern fn glActiveTexture(u32 unit);
+unsafe extern fn glTexImage2D(u32 target, i32 level, i32 inner, i32 w, i32 h, i32 border, u32 format, u32 kind, rawptr<u8> data);
+unsafe extern fn glTexParameteri(u32 target, u32 which, i32 value);
+unsafe extern fn glGenRenderbuffers(i32 n, rawptr<u32> out);
+unsafe extern fn glDeleteRenderbuffers(i32 n, rawptr<u32> names);
+unsafe extern fn glBindRenderbuffer(u32 target, u32 buffer);
+unsafe extern fn glRenderbufferStorageMultisample(u32 target, i32 samples, u32 inner, i32 w, i32 h);
+unsafe extern fn glFramebufferRenderbuffer(u32 target, u32 attachment, u32 kind, u32 buffer);
+unsafe extern fn glGenFramebuffers(i32 n, rawptr<u32> out);
+unsafe extern fn glDeleteFramebuffers(i32 n, rawptr<u32> names);
+unsafe extern fn glBindFramebuffer(u32 target, u32 framebuffer);
+unsafe extern fn glFramebufferTexture2D(u32 target, u32 attachment, u32 kind, u32 texture, i32 level);
+unsafe extern fn glCheckFramebufferStatus(u32 target) : u32;
+unsafe extern fn glBlitFramebuffer(i32 x0, i32 y0, i32 x1, i32 y1, i32 u0, i32 v0, i32 u1, i32 v1, u32 mask, u32 filter);
+unsafe extern fn glViewport(i32 x, i32 y, i32 w, i32 h);
+unsafe extern fn glClear(u32 mask);
+unsafe extern fn glReadPixels(i32 x, i32 y, i32 w, i32 h, u32 format, u32 kind, rawptr<u8> out);
+unsafe extern fn glFenceSync(u32 condition, u32 flags) : rawptr<u8>;
+unsafe extern fn glClientWaitSync(rawptr<u8> fence, u32 flags, u64 nanoseconds) : u32;
+unsafe extern fn glDeleteSync(rawptr<u8> fence);
+
+const u32 SDL_INIT_VIDEO = 0x20;
+const i32 SDL_WINDOWPOS_CENTERED = 0x2FFF0000;
+const u32 SDL_WINDOW_OPENGL = 2;
+const u32 SDL_WINDOW_HIDDEN = 8;
+const u32 SDL_WINDOW_FULLSCREEN_DESKTOP = 0x1001;
+const i32 SDL_GL_DOUBLEBUFFER = 5;
+const i32 SDL_GL_CONTEXT_MAJOR_VERSION = 17;
+const i32 SDL_GL_CONTEXT_MINOR_VERSION = 18;
+const i32 SDL_GL_CONTEXT_PROFILE_MASK = 21;
+const i32 SDL_GL_CONTEXT_PROFILE_CORE = 1;
+const u32 SDL_QUIT = 0x100;
+const u32 SDL_KEYDOWN = 0x300;
+const usize EVENT_BYTES = 64;       // SDL_Event is 56
+
+const i32 KEY_ESC = 27;
+const i32 KEY_SPACE = 32;
+const i32 KEY_F = 102;
+const i32 KEY_P = 112;
+const i32 KEY_Q = 113;
+
+const u32 GL_POINTS = 0;
+const u32 GL_LINES = 1;
+const u32 GL_TRIANGLES = 4;
+const u32 GL_ONE = 1;
+const u32 GL_DEPTH_TEST = 0x0B71;
+const u32 GL_BLEND = 0x0BE2;
+const u32 GL_TEXTURE_2D = 0x0DE1;
+const u32 GL_UNSIGNED_BYTE = 0x1401;
+const u32 GL_FLOAT = 0x1406;
+const u32 GL_RGBA = 0x1908;
+const u32 GL_RENDERER = 0x1F01;
+const u32 GL_VERSION = 0x1F02;
+const u32 GL_NEAREST = 0x2600;
+const u32 GL_LINEAR = 0x2601;
+const u32 GL_TEXTURE_MAG_FILTER = 0x2800;
+const u32 GL_TEXTURE_MIN_FILTER = 0x2801;
+const u32 GL_TEXTURE_WRAP_S = 0x2802;
+const u32 GL_TEXTURE_WRAP_T = 0x2803;
+const u32 GL_DEPTH_BUFFER_BIT = 0x100;
+const u32 GL_COLOR_BUFFER_BIT = 0x4000;
+const u32 GL_RGBA8 = 0x8058;
+const u32 GL_SAMPLE_ALPHA_TO_COVERAGE = 0x809E;
+const u32 GL_CLAMP_TO_EDGE = 0x812F;
+const u32 GL_DEPTH_COMPONENT24 = 0x81A6;
+const u32 GL_TEXTURE0 = 0x84C0;
+const u32 GL_PROGRAM_POINT_SIZE = 0x8642;
+const u32 GL_RGBA32F = 0x8814;
+const u32 GL_RGBA16F = 0x881A;
+const u32 GL_ARRAY_BUFFER = 0x8892;
+const u32 GL_STATIC_DRAW = 0x88E4;
+const u32 GL_FRAGMENT_SHADER = 0x8B30;
+const u32 GL_VERTEX_SHADER = 0x8B31;
+const u32 GL_COMPILE_STATUS = 0x8B81;
+const u32 GL_LINK_STATUS = 0x8B82;
+const u32 GL_READ_FRAMEBUFFER = 0x8CA8;
+const u32 GL_DRAW_FRAMEBUFFER = 0x8CA9;
+const u32 GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
+const u32 GL_COLOR_ATTACHMENT0 = 0x8CE0;
+const u32 GL_DEPTH_ATTACHMENT = 0x8D00;
+const u32 GL_FRAMEBUFFER = 0x8D40;
+const u32 GL_RENDERBUFFER = 0x8D41;
+const u32 GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+const u32 GL_TIMEOUT_EXPIRED = 0x911B;
+const u32 GL_SYNC_FLUSH_COMMANDS_BIT = 1;
+
+const f64 PI = 3.141592653589793;
+const f64 GOLDEN = 2.399963229728653;   // turning by this each time never lines up
+const usize LAMPS = 700;
+const usize BRANCHES = 620;
+const usize BALLS = 120;
+const usize FLAKES = 9000;
+const f64 FOOT = 0.55;                  // where the green begins, and how tall it is
+const f64 TALL = 3.55;
+const f64 TURNS = 14.0;                 // of the string of lamps about the tree
+const f64 WAY = 14.0;                   // seconds each way of lighting them lasts
+const f64 NEAR = 0.1;                   // what the camera sees, from and to
+const f64 FAR = 60.0;
+
+// -------------------------------------------------------------- the model
+
+struct P3
+{
+    f64 x;
+    f64 y;
+    f64 z;
+}
+
+fn p3(f64 x, f64 y, f64 z) : P3
+{
+    P3 { .x = x, .y = y, .z = z }
+}
+
+fn plus(P3 a, P3 b) : P3
+{
+    p3(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+fn times(P3 a, f64 k) : P3
+{
+    p3(a.x * k, a.y * k, a.z * k)
+}
+
+fn dot(P3 a, P3 b) : f64
+{
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn cross(P3 a, P3 b) : P3
+{
+    p3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+fn unit(P3 a) : P3
+{
+    times(a, 1.0 / sqrt(max(dot(a, a), 1.0e-18)))
+}
+
+// Numbers that look random and are the same every time.
+struct Dice
+{
+    u64 state;
+}
+
+fn Dice::roll(ref<Dice, exclusive> d) : f64
+{
+    d.state = d.state ^ (d.state << 13);
+    d.state = d.state ^ (d.state >> 7);
+    d.state = d.state ^ (d.state << 17);
+    to_float<f64>(d.state >> 11) / 9007199254740992.0
+}
+
+// How far the green reaches from the trunk, `high` of the way up (0 to 1).
+fn reach(f64 high) : f64
+{
+    1.55 * powf(1.0 - high, 0.92) + 0.04
+}
+
+// How far up the tree is what is `along` a string wound evenly over a
+// cone: its lower turns are the longer ones.
+fn climb(f64 along) : f64
+{
+    1.0 - sqrt(1.0 - along)
+}
+
+// Where each lamp is: x, y, z and its number.
+fn lamps() : Vec<f32>
+{
+    Dice dice = Dice { .state = 88172645463325252 };
+    Vec<f32> out = Vec::new();
+    foreach (i in 0..LAMPS)
+    {
+        f64 high = climb((to_float<f64>(i) + 0.5) / to_float<f64>(LAMPS));
+        f64 round = high * TURNS * 2.0 * PI;
+        f64 r = reach(high) * 1.01 + 0.03 + 0.03 * Dice::roll(&mut dice);
+        put4(&mut out, r * cos(round), FOOT + TALL * high + 0.05 * (Dice::roll(&mut dice) - 0.5), r * sin(round), to_float<f64>(i));
+    }
+    out
+}
+
+fn put4(ref<Vec<f32>, exclusive> v, f64 a, f64 b, f64 c, f64 d)
+{
+    Vec::push(v, to_float<f32>(a));
+    Vec::push(v, to_float<f32>(b));
+    Vec::push(v, to_float<f32>(c));
+    Vec::push(v, to_float<f32>(d));
+}
+
+// The two lamps nearest to `p`, and how much light each gives there:
+// number, light, number, light. Only lamps about a turn of the string
+// above or below are looked at, since the string climbs steadily.
+fn nearest(slice<f32, shared> lamp, P3 p) : array<f64, 4>
+{
+    f64 high = clamp((p.y - FOOT) / TALL, 0.0, 1.0);
+    f64 low = max(high - 1.3 / TURNS, 0.0);
+    f64 top = min(high + 1.3 / TURNS, 1.0);
+    f64 n = to_float<f64>(LAMPS);
+    usize from = to_int<usize>((1.0 - (1.0 - low) * (1.0 - low)) * n);
+    usize to = min(to_int<usize>((1.0 - (1.0 - top) * (1.0 - top)) * n) + 1, LAMPS);
+    from = min(from, to - 2);
+    usize a = from;
+    usize b = from;
+    f64 da = 1.0e9;
+    f64 db = 1.0e9;
+    foreach (i in from..to)
+    {
+        f64 dx = to_float<f64>(lamp[i * 4]) - p.x;
+        f64 dy = to_float<f64>(lamp[i * 4 + 1]) - p.y;
+        f64 dz = to_float<f64>(lamp[i * 4 + 2]) - p.z;
+        f64 d = dx * dx + dy * dy + dz * dz;
+        if (d < da)
+        {
+            b = a;
+            db = da;
+            a = i;
+            da = d;
+        }
+        else if (d < db)
+        {
+            b = i;
+            db = d;
+        }
+    }
+    [to_float<f64>(a), 0.011 / (da + 0.006), to_float<f64>(b), 0.011 / (db + 0.006)]
+}
+
+// Fir needles all round a twig `length` long from `p` along `way`: two
+// ends each, and for each end eight numbers (see needle_vertex).
+fn needles(ref<Vec<f32>, exclusive> out, slice<f32, shared> lamp, ref<Dice, exclusive> dice, P3 p, P3 way, f64 length)
+{
+    P3 side = unit(cross(way, p3(0.0, 1.0, 0.01)));
+    P3 over = cross(side, way);
+    usize count = to_int<usize>(length * 105.0) + 3;
+    foreach (i in 0..count)
+    {
+        f64 along = (to_float<f64>(i) + Dice::roll(dice)) / to_float<f64>(count) * length;
+        f64 round = 2.0 * PI * Dice::roll(dice);
+        P3 out_way = plus(times(side, cos(round)), times(over, sin(round)));
+        P3 root = plus(p, times(way, along));
+        f64 size = 0.055 + 0.030 * Dice::roll(dice);
+        P3 tip = plus(root, times(unit(plus(times(way, 0.62), times(out_way, 0.78))), size));
+        // Deep in the tree little light comes; on the upper side snow lies.
+        f64 high = clamp((root.y - FOOT) / TALL, 0.0, 1.0);
+        f64 open = clamp(sqrt(root.x * root.x + root.z * root.z) / reach(high), 0.0, 1.0);
+        open = 0.12 + 0.88 * open * open;
+        f64 snow = if (out_way.y > 0.70 && Dice::roll(dice) < 0.42) { 2.0 } else { 0.0 };
+        array<f64, 4> by = nearest(lamp, tip);
+        put4(out, root.x, root.y, root.z, snow + open * 0.55);
+        put4(out, by[0], by[1] * open * 0.7, by[2], by[3] * open * 0.7);
+        put4(out, tip.x, tip.y, tip.z, snow + open);
+        put4(out, by[0], by[1] * open, by[2], by[3] * open);
+    }
+}
+
+// The tree's green: branches set round the trunk by the golden angle,
+// more of them low down; each dips and turns up again, and carries twigs
+// on both sides that grow shorter toward its end.
+fn green(slice<f32, shared> lamp) : Vec<f32>
+{
+    Dice dice = Dice { .state = 362436069521288629 };
+    Vec<f32> out = Vec::new();
+    foreach (k in 0..BRANCHES)
+    {
+        f64 high = climb((to_float<f64>(k) + 0.5) / to_float<f64>(BRANCHES));
+        f64 round = to_float<f64>(k) * GOLDEN;
+        P3 away = p3(cos(round), 0.0, sin(round));
+        P3 side = p3(-sin(round), 0.0, cos(round));
+        // Tiers: the outline goes in and out a little on the way up.
+        f64 length = reach(high) * (0.86 + 0.20 * Dice::roll(&mut dice)) * (1.0 + 0.07 * cos(2.0 * PI * 8.0 * high));
+        P3 root = p3(0.0, FOOT + TALL * high + 0.10 * length, 0.0);
+        P3 last = plus(root, times(away, 0.04));
+        usize pieces = max(to_int<usize>(length / 0.09), 2);
+        foreach (i in 1..pieces + 1)
+        {
+            f64 u = to_float<f64>(i) / to_float<f64>(pieces);
+            P3 here = plus(root, plus(times(away, 0.04 + (length - 0.04) * u), p3(0.0, length * (-0.34 * u + 0.26 * u * u), 0.0)));
+            P3 step = plus(here, times(last, -1.0));
+            P3 way = unit(step);
+            // Nothing is seen of the innermost part.
+            if (u > 0.25)
+            {
+                needles(&mut out, lamp, &mut dice, last, way, sqrt(dot(step, step)));
+                f64 twig = 0.33 * length * powf(1.0 - u, 0.7) + 0.05;
+                foreach (s in [-1.0, 1.0])
+                {
+                    P3 off = unit(plus(times(way, 0.66), plus(times(side, 0.75 * s), p3(0.0, -0.10 + 0.12 * Dice::roll(&mut dice), 0.0))));
+                    needles(&mut out, lamp, &mut dice, here, off, twig * (0.8 + 0.4 * Dice::roll(&mut dice)));
+                }
+            }
+            last = here;
+        }
+    }
+    // The leader, straight up at the top.
+    needles(&mut out, lamp, &mut dice, p3(0.0, FOOT + TALL * 0.93, 0.0), p3(0.0, 1.0, 0.0), 0.30);
+    out
+}
+
+// The glass balls: where, radius, colour, and the lamp nearest.
+fn balls(slice<f32, shared> lamp) : Vec<f32>
+{
+    Dice dice = Dice { .state = 521288629123456789 };
+    array<P3, 6> paints = [p3(0.85, 0.03, 0.04), p3(0.95, 0.55, 0.10), p3(0.70, 0.74, 0.80), p3(0.05, 0.22, 0.80), p3(0.05, 0.50, 0.16),
+                           p3(0.62, 0.06, 0.55)];
+    Vec<f32> out = Vec::new();
+    foreach (k in 0..BALLS)
+    {
+        f64 high = climb(0.10 + (to_float<f64>(k) + 0.5) / to_float<f64>(BALLS) * 0.885);
+        f64 round = to_float<f64>(k) * GOLDEN + 1.0;
+        f64 size = (0.060 + 0.035 * Dice::roll(&mut dice)) * (1.0 - 0.35 * high);
+        f64 r = reach(high) + 0.02;
+        P3 at = p3(r * cos(round), FOOT + TALL * high - size, r * sin(round));
+        P3 paint = paints[k % 6];
+        put4(&mut out, at.x, at.y, at.z, size);
+        put4(&mut out, paint.x, paint.y, paint.z, nearest(lamp, at)[0]);
+    }
+    out
+}
+
+// ------------------------------------------------------------ solid things
+//
+// A list of triangles, ten numbers to a corner: where it is, which way
+// the surface faces, its colour, and what it is (see solid_vertex).
+
+struct Paint
+{
+    f64 r;
+    f64 g;
+    f64 b;
+    f64 kind;
+}
+
+fn coat(f64 r, f64 g, f64 b) : Paint
+{
+    Paint { .r = r, .g = g, .b = b, .kind = 1.0 }
+}
+
+fn corner(ref<Vec<f32>, exclusive> out, P3 p, P3 n, Paint c)
+{
+    put4(out, p.x, p.y, p.z, n.x);
+    put4(out, n.y, n.z, c.r, c.g);
+    Vec::push(out, to_float<f32>(c.b));
+    Vec::push(out, to_float<f32>(c.kind));
+}
+
+fn triangle(ref<Vec<f32>, exclusive> out, P3 a, P3 b, P3 c, P3 n, Paint paint)
+{
+    corner(out, a, n, paint);
+    corner(out, b, n, paint);
+    corner(out, c, n, paint);
+}
+
+// A box standing on `foot`, turned by `turn`, of these half widths.
+fn block(ref<Vec<f32>, exclusive> out, P3 foot, f64 w, f64 h, f64 d, f64 turn, Paint paint)
+{
+    array<P3, 3> axes = [p3(cos(turn), 0.0, sin(turn)), p3(0.0, 1.0, 0.0), p3(-sin(turn), 0.0, cos(turn))];
+    array<f64, 3> half = [w, h * 0.5, d];
+    P3 middle = plus(foot, p3(0.0, h * 0.5, 0.0));
+    foreach (k in 0..3: usize)
+    {
+        usize i = (k + 1) % 3;
+        usize j = (k + 2) % 3;
+        foreach (s in [-1.0, 1.0])
+        {
+            P3 n = times(axes[k], s);
+            P3 face = plus(middle, times(n, half[k]));
+            P3 u = times(axes[i], half[i]);
+            P3 v = times(axes[j], half[j]);
+            P3 a = plus(face, plus(u, v));
+            P3 b = plus(face, plus(times(u, -1.0), v));
+            P3 c = plus(face, times(plus(u, v), -1.0));
+            P3 e = plus(face, plus(u, times(v, -1.0)));
+            triangle(out, a, b, c, n, paint);
+            triangle(out, a, c, e, n, paint);
+        }
+    }
+}
+
+// A round thing from `a` to `b`, `ra` and `rb` thick at its ends: a
+// post, a cone, a brim.
+fn post(ref<Vec<f32>, exclusive> out, P3 a, P3 b, f64 ra, f64 rb, usize sides, Paint paint)
+{
+    P3 axis = plus(b, times(a, -1.0));
+    P3 way = unit(axis);
+    P3 u = unit(cross(way, if (abs(way.y) > 0.9) { p3(1.0, 0.0, 0.0) } else { p3(0.0, 1.0, 0.0) }));
+    P3 v = cross(way, u);
+    f64 lean = (ra - rb) / sqrt(dot(axis, axis));
+    foreach (i in 0..sides)
+    {
+        f64 t0 = 2.0 * PI * to_float<f64>(i) / to_float<f64>(sides);
+        f64 t1 = 2.0 * PI * to_float<f64>(i + 1) / to_float<f64>(sides);
+        P3 e0 = plus(times(u, cos(t0)), times(v, sin(t0)));
+        P3 e1 = plus(times(u, cos(t1)), times(v, sin(t1)));
+        P3 n0 = unit(plus(e0, times(way, lean)));
+        P3 n1 = unit(plus(e1, times(way, lean)));
+        P3 a0 = plus(a, times(e0, ra));
+        P3 a1 = plus(a, times(e1, ra));
+        P3 b0 = plus(b, times(e0, rb));
+        P3 b1 = plus(b, times(e1, rb));
+        corner(out, a0, n0, paint);
+        corner(out, a1, n1, paint);
+        corner(out, b1, n1, paint);
+        corner(out, a0, n0, paint);
+        corner(out, b1, n1, paint);
+        corner(out, b0, n0, paint);
+        triangle(out, b, b0, b1, way, paint);
+        triangle(out, a, a0, a1, times(way, -1.0), paint);
+    }
+}
+
+fn globe(ref<Vec<f32>, exclusive> out, P3 middle, f64 r, usize parts, Paint paint)
+{
+    foreach (j in 0..parts)
+    {
+        f64 e0 = PI * (to_float<f64>(j) / to_float<f64>(parts) - 0.5);
+        f64 e1 = PI * (to_float<f64>(j + 1) / to_float<f64>(parts) - 0.5);
+        foreach (i in 0..parts * 2)
+        {
+            f64 t0 = PI * to_float<f64>(i) / to_float<f64>(parts);
+            f64 t1 = PI * to_float<f64>(i + 1) / to_float<f64>(parts);
+            array<P3, 4> n = [p3(cos(e0) * cos(t0), sin(e0), cos(e0) * sin(t0)), p3(cos(e0) * cos(t1), sin(e0), cos(e0) * sin(t1)),
+                              p3(cos(e1) * cos(t1), sin(e1), cos(e1) * sin(t1)), p3(cos(e1) * cos(t0), sin(e1), cos(e1) * sin(t0))];
+            foreach (k in [0: usize, 1, 2, 0, 2, 3]) { corner(out, plus(middle, times(n[k], r)), n[k], paint); }
+        }
+    }
+}
+
+struct Parcel
+{
+    f64 x;
+    f64 z;
+    f64 w;
+    f64 h;
+    f64 d;
+    f64 turn;
+    Paint paper;
+    Paint ribbon;
+}
+
+fn parcels() : array<Parcel, 7>
+{
+    Paint red = coat(0.70, 0.03, 0.05);
+    Paint gold = coat(0.95, 0.60, 0.15);
+    Paint green = coat(0.04, 0.38, 0.14);
+    Paint white = coat(0.85, 0.85, 0.88);
+    Paint blue = coat(0.06, 0.16, 0.62);
+    Paint plum = coat(0.42, 0.06, 0.45);
+    [Parcel { .x = 1.05, .z = 0.75, .w = 0.24, .h = 0.34, .d = 0.24, .turn = 0.4, .paper = red, .ribbon = gold },
+     Parcel { .x = 0.45, .z = 1.30, .w = 0.32, .h = 0.20, .d = 0.21, .turn = -0.3, .paper = green, .ribbon = white },
+     Parcel { .x = -0.55, .z = 1.10, .w = 0.18, .h = 0.42, .d = 0.18, .turn = 0.9, .paper = blue, .ribbon = white },
+     Parcel { .x = -1.20, .z = 0.25, .w = 0.28, .h = 0.26, .d = 0.22, .turn = 0.2, .paper = white, .ribbon = red },
+     Parcel { .x = -0.70, .z = -1.05, .w = 0.25, .h = 0.30, .d = 0.25, .turn = 0.7, .paper = plum, .ribbon = gold },
+     Parcel { .x = 0.50, .z = -1.20, .w = 0.30, .h = 0.22, .d = 0.24, .turn = -0.5, .paper = gold, .ribbon = red },
+     Parcel { .x = 1.30, .z = -0.35, .w = 0.17, .h = 0.24, .d = 0.17, .turn = 1.1, .paper = green, .ribbon = red }]
+}
+
+const f64 MAN_X = -2.15;        // where the snowman stands
+const f64 MAN_Z = 1.05;
+
+// How high the snow lies: flat about the tree, in drifts farther off.
+fn drift(f64 x, f64 z) : f64
+{
+    f64 r = sqrt(x * x + z * z);
+    f64 k = clamp((r - 3.0) / 9.0, 0.0, 1.0);
+    0.02 * sin(x * 1.7 + 0.5) * cos(z * 1.9) + k * k * (0.30 * sin(x * 0.45) * cos(z * 0.38 + 1.0) + 0.12 * sin(x * 0.9 + z * 1.1))
+}
+
+// How open the snow at (x, z) is to the light: less close by a parcel,
+// the snowman and the trunk.
+fn openness(f64 x, f64 z) : f64
+{
+    f64 open = 0.98;
+    foreach (p in parcels())
+    {
+        f64 dx = x - p.x;
+        f64 dz = z - p.z;
+        f64 u = abs(dx * cos(p.turn) + dz * sin(p.turn)) - p.w;
+        f64 v = abs(dz * cos(p.turn) - dx * sin(p.turn)) - p.d;
+        f64 off = sqrt(max(u, 0.0) * max(u, 0.0) + max(v, 0.0) * max(v, 0.0));
+        open *= 1.0 - 0.65 * exp(-off * 9.0);
+    }
+    f64 man = max(sqrt((x - MAN_X) * (x - MAN_X) + (z - MAN_Z) * (z - MAN_Z)) - 0.30, 0.0);
+    f64 trunk = max(sqrt(x * x + z * z) - 0.1, 0.0);
+    open * (1.0 - 0.6 * exp(-man * 8.0)) * (1.0 - 0.6 * exp(-trunk * 5.0))
+}
+
+// The snow on the ground: rings of squares, small near the tree.
+fn ground(ref<Vec<f32>, exclusive> out)
+{
+    usize rings = 90;
+    usize sides = 128;
+    f64 e = 0.05;
+    Vec<P3> at = Vec::new();
+    foreach (j in 0..rings + 1)
+    {
+        f64 u = to_float<f64>(j) / to_float<f64>(rings);
+        f64 r = 3.2 * u + 36.8 * u * u * u * u;
+        foreach (i in 0..sides + 1)
+        {
+            f64 t = 2.0 * PI * to_float<f64>(i % sides) / to_float<f64>(sides);
+            Vec::push(&mut at, p3(r * cos(t), drift(r * cos(t), r * sin(t)), r * sin(t)));
+        }
+    }
+    foreach (j in 0..rings)
+    {
+        foreach (i in 0..sides)
+        {
+            usize a = j * (sides + 1) + i;
+            foreach (k in [a, a + 1, a + sides + 2, a, a + sides + 2, a + sides + 1])
+            {
+                P3 p = at[k];
+                P3 n = unit(p3((drift(p.x - e, p.z) - drift(p.x + e, p.z)) / (2.0 * e), 1.0, (drift(p.x, p.z - e) - drift(p.x, p.z + e)) / (2.0 * e)));
+                corner(out, p, n, Paint { .r = 0.80, .g = 0.87, .b = 1.0, .kind = openness(p.x, p.z) });
+            }
+        }
+    }
+}
+
+// Two loops of ribbon on top of a parcel.
+fn bow(ref<Vec<f32>, exclusive> out, P3 at, f64 turn, f64 size, Paint paint)
+{
+    foreach (k in 0..4)
+    {
+        f64 t = turn + to_float<f64>(k) * PI * 0.5 + 0.4;
+        P3 way = p3(cos(t), 0.0, sin(t));
+        P3 wide = times(p3(-sin(t), 0.0, cos(t)), size * 0.22);
+        foreach (i in 0..12)
+        {
+            f64 a0 = 2.0 * PI * to_float<f64>(i) / 12.0;
+            f64 a1 = 2.0 * PI * to_float<f64>(i + 1) / 12.0;
+            P3 q0 = plus(at, plus(times(way, size * (0.5 - 0.5 * cos(a0))), p3(0.0, size * (0.34 - 0.34 * cos(a0) + 0.30 * sin(a0)) * 0.7, 0.0)));
+            P3 q1 = plus(at, plus(times(way, size * (0.5 - 0.5 * cos(a1))), p3(0.0, size * (0.34 - 0.34 * cos(a1) + 0.30 * sin(a1)) * 0.7, 0.0)));
+            P3 n = unit(cross(plus(q1, times(q0, -1.0)), wide));
+            if (n.y < 0.0) { n = times(n, -1.0); }
+            triangle(out, plus(q0, wide), plus(q1, wide), plus(q1, times(wide, -1.0)), n, paint);
+            triangle(out, plus(q0, wide), plus(q1, times(wide, -1.0)), plus(q0, times(wide, -1.0)), n, paint);
+        }
+    }
+}
+
+fn snowman(ref<Vec<f32>, exclusive> out)
+{
+    Paint snow = coat(0.86, 0.91, 1.0);
+    Paint coal = coat(0.02, 0.02, 0.025);
+    Paint scarf = coat(0.75, 0.04, 0.05);
+    P3 at = p3(MAN_X, 0.0, MAN_Z);
+    // He looks a little toward the tree and a little toward us.
+    P3 face = unit(p3(0.45, 0.0, 0.90));
+    P3 side = p3(face.z, 0.0, -face.x);
+    globe(out, plus(at, p3(0.0, 0.32, 0.0)), 0.40, 18, snow);
+    globe(out, plus(at, p3(0.0, 0.87, 0.0)), 0.28, 16, snow);
+    P3 head = plus(at, p3(0.0, 1.27, 0.0));
+    globe(out, head, 0.20, 16, snow);
+    foreach (s in [-1.0, 1.0])
+    {
+        globe(out, plus(head, times(unit(plus(plus(face, times(side, 0.36 * s)), p3(0.0, 0.28, 0.0))), 0.195)), 0.026, 6, coal);
+        // An arm of twig.
+        P3 elbow = plus(plus(at, p3(0.0, 1.10, 0.0)), times(side, 0.56 * s));
+        post(out, plus(plus(at, p3(0.0, 0.93, 0.0)), times(side, 0.24 * s)), elbow, 0.018, 0.012, 6, coat(0.16, 0.09, 0.05));
+        post(out, elbow, plus(elbow, plus(times(side, 0.10 * s), p3(0.0, 0.13, 0.0))), 0.011, 0.006, 5, coat(0.16, 0.09, 0.05));
+        post(out, elbow, plus(elbow, times(side, 0.15 * s)), 0.011, 0.006, 5, coat(0.16, 0.09, 0.05));
+    }
+    foreach (k in 0..5)
+    {
+        f64 a = (to_float<f64>(k) - 2.0) * 0.21;
+        globe(out, plus(head, times(unit(plus(plus(face, times(side, a)), p3(0.0, -0.42 + a * a * 0.9, 0.0))), 0.193)), 0.015, 5, coal);
+    }
+    post(out, plus(head, times(face, 0.17)), plus(head, plus(times(face, 0.42), p3(0.0, -0.03, 0.0))), 0.035, 0.004, 10, coat(0.95, 0.35, 0.05));
+    foreach (k in 0..3)
+    {
+        f64 e = 0.40 - 0.42 * to_float<f64>(k);
+        globe(out, plus(plus(at, p3(0.0, 0.87, 0.0)), times(plus(times(face, cos(e)), p3(0.0, sin(e), 0.0)), 0.275)), 0.024, 6, coal);
+    }
+    post(out, plus(at, p3(0.0, 1.06, 0.0)), plus(at, p3(0.0, 1.14, 0.0)), 0.205, 0.185, 20, scarf);
+    P3 knot = plus(plus(at, p3(0.0, 1.08, 0.0)), plus(times(face, 0.19), times(side, 0.10)));
+    post(out, knot, plus(knot, plus(p3(0.0, -0.36, 0.0), times(face, 0.10))), 0.040, 0.050, 8, scarf);
+    // The hat, a little to one side.
+    P3 tilt = unit(p3(0.10, 1.0, -0.06));
+    P3 brim = plus(head, times(tilt, 0.14));
+    post(out, brim, plus(brim, times(tilt, 0.025)), 0.25, 0.25, 22, coal);
+    post(out, brim, plus(brim, times(tilt, 0.27)), 0.155, 0.165, 22, coal);
+    post(out, plus(brim, times(tilt, 0.025)), plus(brim, times(tilt, 0.075)), 0.162, 0.163, 22, scarf);
+}
+
+// The star at the top: ten corners, thick in the middle, on both sides.
+fn star(ref<Vec<f32>, exclusive> out)
+{
+    P3 middle = p3(0.0, FOOT + TALL + 0.26, 0.0);
+    foreach (k in 0..10)
+    {
+        array<P3, 2> tips = [p3(0.0, 0.0, 0.0), p3(0.0, 0.0, 0.0)];
+        foreach (i in 0..2: usize)
+        {
+            usize n = narrow<usize>(k) + i;
+            f64 r = if (n % 2 == 0) { 0.24 } else { 0.095 };
+            f64 t = PI * to_float<f64>(n) / 5.0 + PI * 0.5;
+            tips[i] = plus(middle, p3(r * cos(t), r * sin(t), 0.0));
+        }
+        foreach (s in [-1.0, 1.0])
+        {
+            P3 peak = plus(middle, p3(0.0, 0.0, 0.065 * s));
+            P3 n = unit(cross(plus(tips[1], times(tips[0], -1.0)), plus(peak, times(tips[0], -1.0))));
+            triangle(out, tips[0], tips[1], peak, n, Paint { .r = 1.5, .g = 0.92, .b = 0.30, .kind = 2.0 });
+        }
+    }
+}
+
+fn solids() : Vec<f32>
+{
+    Vec<f32> out = Vec::new();
+    ground(&mut out);
+    Paint bark = coat(0.16, 0.10, 0.06);
+    post(&mut out, p3(0.0, -0.05, 0.0), p3(0.0, FOOT + TALL * 0.95, 0.0), 0.10, 0.015, 14, bark);
+    // The dark within the tree, so that one does not see through it.
+    post(&mut out, p3(0.0, FOOT + 0.10, 0.0), p3(0.0, FOOT + TALL * 0.90, 0.0), reach(0.0) * 0.50, 0.02, 40, coat(0.012, 0.030, 0.014));
+    foreach (p in parcels())
+    {
+        P3 foot = p3(p.x, drift(p.x, p.z) - 0.02, p.z);
+        block(&mut out, foot, p.w, p.h, p.d, p.turn, p.paper);
+        block(&mut out, foot, p.w * 0.15, p.h + 0.006, p.d + 0.006, p.turn, p.ribbon);
+        block(&mut out, foot, p.w + 0.006, p.h + 0.006, p.d * 0.15, p.turn, p.ribbon);
+        bow(&mut out, plus(foot, p3(0.0, p.h, 0.0)), p.turn, 0.6 * min(p.w, p.d) + 0.03, p.ribbon);
+    }
+    snowman(&mut out);
+    star(&mut out);
+    out
+}
+
+// -------------------------------------------------------------- the camera
+
+struct Camera
+{
+    P3 eye;
+    P3 right;
+    P3 up;
+    P3 ahead;
+    f64 across;         // how much the lens enlarges
+    f64 down;
+}
+
+// Where the camera is at time `t`, for a picture `shape` times as wide
+// as high: walking round the tree, now nearer and now farther. A narrow
+// picture is taken from the same place with a wider lens.
+fn Camera::at(f64 t, f64 shape) : Camera
+{
+    f64 round = 1.05 + t * 0.055;
+    f64 away = 7.9 + 0.9 * sin(t * 0.11);
+    P3 eye = p3(away * cos(round), 1.75 + 0.55 * sin(t * 0.083), away * sin(round));
+    P3 ahead = unit(plus(p3(0.0, 2.22, 0.0), times(eye, -1.0)));
+    P3 right = unit(cross(ahead, p3(0.0, 1.0, 0.0)));
+    f64 down = 2.75 * min(shape / 1.0, 1.0);
+    Camera { .eye = eye, .right = right, .up = cross(right, ahead), .ahead = ahead, .across = down / shape, .down = down }
+}
+
+// Where a point falls in a picture w by h, from its top left corner, and
+// how far off it is: `see` in the shaders, in CobaltC.
+fn Camera::see(ref<Camera, shared> c, P3 p, f64 w, f64 h) : P3
+{
+    P3 q = plus(p, times(c.eye, -1.0));
+    f64 off = dot(q, c.ahead);
+    p3((0.5 + 0.5 * dot(q, c.right) * c.across / off) * w, (0.5 - 0.5 * dot(q, c.up) * c.down / off) * h, off)
+}
+
+// ------------------------------------------------------------ the shaders
+//
+// Each is GLSL, the card's language, kept here as lines of text. A
+// vertex shader runs once for each corner or point; a fragment shader
+// runs once for each pixel that is covered.
+
+fn joined(slice<str, shared> lines) : String
+{
+    String s = String::new();
+    foreach (l in lines)
+    {
+        String::append(&mut s, *l);
+        String::append(&mut s, "\n");
+    }
+    s
+}
+
+// What every shader that places something shares: where the camera is
+// and what it sees, the clock, and the lamps, which are two small
+// textures (where each one is, and its colour just now).
+fn common() : String
+{
+    joined(&["uniform vec4 eye;",
+             "uniform vec4 right;",
+             "uniform vec4 up;",
+             "uniform vec4 ahead;",
+             "uniform vec4 lens;       // how much the lens enlarges across and up; two numbers for depth",
+             "uniform vec4 clock;      // seconds; the light show's seconds; how many lamps; the picture's height",
+             "uniform sampler2D lamp_at;",
+             "uniform sampler2D lamp_now;",
+             "float hash(float n) { return fract(sin(n * 12.9898) * 43758.5453); }",
+             "vec4 see(vec3 p)",
+             "{",
+             "    vec3 q = p - eye.xyz;",
+             "    float off = dot(q, ahead.xyz);",
+             "    return vec4(dot(q, right.xyz) * lens.x, dot(q, up.xyz) * lens.y, off * lens.z + lens.w, off);",
+             "}",
+             "vec3 colour_of(float id) { return texelFetch(lamp_now, ivec2(int(id), 0), 0).rgb; }",
+             "vec3 place_of(float id) { return texelFetch(lamp_at, ivec2(int(id), 0), 0).xyz; }",
+             "// The light that forty lamps, spread over the tree, throw on a surface.",
+             "vec3 pooled(vec3 p, vec3 n)",
+             "{",
+             "    vec3 sum = vec3(0.0);",
+             "    for (int i = 0; i < 40; i++)",
+             "    {",
+             "        float id = floor((float(i) + 0.5) * clock.z / 40.0);",
+             "        vec3 to = place_of(id) - p;",
+             "        float d2 = dot(to, to);",
+             "        sum += colour_of(id) * max(dot(n, to) / sqrt(d2) + 0.15, 0.0) / (d2 + 0.25);",
+             "    }",
+             "    return sum * 0.105;",
+             "}"])
+}
+
+// One triangle that covers the whole picture, for the shaders that work
+// on every pixel.
+fn whole_vertex() : String
+{
+    joined(&["#version 330 core",
+             "out vec2 uv;",
+             "void main()",
+             "{",
+             "    uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);",
+             "    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);",
+             "}"])
+}
+
+// The light show: the colour of every lamp just now, a pixel to a lamp.
+// Six ways of lighting them, fourteen seconds each, melting into one
+// another.
+fn lamps_fragment() : String
+{
+    joined(&["#version 330 core",
+             "out vec4 colour;",
+             "uniform vec4 clock;",
+             "float hash(float n) { return fract(sin(n * 12.9898) * 43758.5453); }",
+             "vec3 hue(float h) { return clamp(abs(fract(h + vec3(0.0, 0.6667, 0.3333)) * 6.0 - 3.0) - 1.0, 0.0, 1.0); }",
+             "vec3 bulb(float id)",
+             "{",
+             "    int k = int(mod(id, 5.0));",
+             "    if (k == 0) { return vec3(1.0, 0.06, 0.03); }",
+             "    if (k == 1) { return vec3(1.0, 0.55, 0.08); }",
+             "    if (k == 2) { return vec3(0.05, 0.95, 0.15); }",
+             "    if (k == 3) { return vec3(0.08, 0.25, 1.0); }",
+             "    return vec3(1.0, 0.08, 0.65);",
+             "}",
+             "vec3 way(int which, float id, float t)",
+             "{",
+             "    float s = id / clock.z;                  // how far along the string",
+             "    float high = 1.0 - sqrt(1.0 - s);        // how far up the tree",
+             "    float turn = high * 14.0;                // how many times round",
+             "    // 0: every colour, each lamp twinkling in its own time.",
+             "    if (which == 0) { return bulb(id) * (0.55 + 0.45 * sin(t * (1.0 + 2.0 * hash(id)) + 6.28 * hash(id + 7.0))); }",
+             "    // 1: runs of light chasing one another up the string.",
+             "    if (which == 1) { return bulb(id) * (0.12 + 1.1 * pow(0.5 + 0.5 * cos(6.2832 * (id / 10.0 - t * 0.9)), 3.0)); }",
+             "    // 2: a rainbow climbing the tree.",
+             "    if (which == 2) { return hue(high * 1.6 - t * 0.16) * 0.85 + 0.03; }",
+             "    // 3: warm white, with sparks.",
+             "    if (which == 3)",
+             "    {",
+             "        float beat = floor(t * 7.0 + hash(id) * 7.0);",
+             "        return vec3(1.0, 0.62, 0.26) * (0.38 + 2.2 * step(0.965, hash(id * 0.37 + beat * 1.31)));",
+             "    }",
+             "    // 4: red and white in a turning spiral.",
+             "    if (which == 4) { return mix(vec3(1.0, 0.04, 0.03), vec3(0.95, 0.85, 0.75), smoothstep(-0.25, 0.25, sin(6.2832 * (2.0 * fract(turn) + high * 3.0 - t * 0.35)))) * 0.85; }",
+             "    // 5: red and green breathing in turn, gold always.",
+             "    float breath = 0.5 + 0.5 * sin(t * 1.9);",
+             "    int k = int(mod(id, 3.0));",
+             "    if (k == 0) { return vec3(1.0, 0.05, 0.03) * (0.08 + breath); }",
+             "    if (k == 1) { return vec3(0.05, 0.95, 0.12) * (1.08 - breath); }",
+             "    return vec3(1.0, 0.58, 0.16) * 0.55;",
+             "}",
+             "void main()",
+             "{",
+             "    float id = floor(gl_FragCoord.x);",
+             "    float c = clock.y / 14.0;",
+             "    int which = int(mod(floor(c), 6.0));",
+             "    int next = int(mod(float(which) + 1.0, 6.0));",
+             "    float melt = smoothstep(0.88, 1.0, fract(c));",
+             "    colour = vec4(mix(way(which, id, clock.y), way(next, id, clock.y), melt), 1.0);",
+             "}"])
+}
+
+// That triangle again, but behind everything.
+fn sky_vertex() : String
+{
+    joined(&["#version 330 core",
+             "out vec2 uv;",
+             "void main()",
+             "{",
+             "    uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);",
+             "    gl_Position = vec4(uv * 2.0 - 1.0, 0.999999, 1.0);",
+             "}"])
+}
+
+// The night: stars, a moon, northern lights, and far hills and firs
+// along the horizon.
+fn sky_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform vec4 right;",
+             "uniform vec4 up;",
+             "uniform vec4 ahead;",
+             "uniform vec4 lens;",
+             "uniform vec4 clock;",
+             "float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }",
+             "// How high a row of firs stands at `c` firs along.",
+             "float firs(float c, float tall, float salt)",
+             "{",
+             "    float n = floor(c);",
+             "    float h = tall * (0.45 + 0.55 * hash2(vec2(n, salt)));",
+             "    float across = abs(fract(c) - 0.5) * 2.0;",
+             "    float edge = 1.0 - across;",
+             "    return h * (edge - 0.13 * fract(edge * 5.0));",
+             "}",
+             "void main()",
+             "{",
+             "    vec2 at = uv * 2.0 - 1.0;",
+             "    vec3 d = normalize(ahead.xyz + right.xyz * at.x / lens.x + up.xyz * at.y / lens.y);",
+             "    float e = d.y;",
+             "    float round = atan(d.z, d.x);",
+             "    float t = clock.x;",
+             "    vec3 c = mix(vec3(0.007, 0.015, 0.042), vec3(0.0010, 0.0022, 0.009), smoothstep(0.0, 0.55, e));",
+             "    if (e > 0.0)",
+             "    {",
+             "        // Northern lights: a curtain whose foot wanders, streaked upward.",
+             "        float foot = 0.20 + 0.05 * sin(round * 3.0 + t * 0.05) + 0.025 * sin(round * 7.0 - t * 0.08);",
+             "        float h = e - foot;",
+             "        float streak = 0.55 + 0.45 * sin(round * 46.0 + 2.5 * sin(round * 9.0 + t * 0.21));",
+             "        float where = 0.5 + 0.5 * sin(round * 2.0 + t * 0.03);",
+             "        c += mix(vec3(0.02, 0.30, 0.13), vec3(0.16, 0.05, 0.28), smoothstep(0.0, 0.28, h))",
+             "             * smoothstep(-0.03, 0.03, h) * exp(-max(h, 0.0) * 8.0) * streak * where * 0.42;",
+             "        // Stars, one to a square at most.",
+             "        vec2 grid = vec2(round * 46.0 * sqrt(max(1.0 - e * e, 0.05)), e * 46.0);",
+             "        vec2 cell = floor(grid);",
+             "        float luck = hash2(cell);",
+             "        if (luck > 0.62)",
+             "        {",
+             "            vec2 spot = vec2(hash2(cell + 3.1), hash2(cell + 8.7)) * 0.7 + 0.15;",
+             "            float r = length(fract(grid) - spot);",
+             "            c += vec3(0.85, 0.92, 1.0) * exp(-r * r * 700.0) * (luck - 0.60) * 2.6 * (0.7 + 0.3 * sin(t * 2.3 + luck * 90.0)) * smoothstep(0.03, 0.2, e);",
+             "        }",
+             "        // The moon, kept round wherever in the picture it stands.",
+             "        vec3 moon = normalize(vec3(-0.66, 0.27, -0.70));",
+             "        float off = dot(moon, ahead.xyz);",
+             "        if (off > 0.1)",
+             "        {",
+             "            vec2 q = (uv * 2.0 - 1.0) / lens.xy - vec2(dot(moon, right.xyz), dot(moon, up.xyz)) / off;",
+             "            float r = length(q) / 0.030;",
+             "            float seas = sin(q.x * 150.0 + 1.0) * sin(q.y * 170.0 + q.x * 90.0) + 0.6 * sin(q.x * 330.0 + q.y * 210.0);",
+             "            vec3 face = vec3(0.62, 0.60, 0.52) * (0.80 - 0.22 * smoothstep(-0.1, 0.8, seas)) * (1.0 - 0.25 * r * r);",
+             "            c = mix(c, face, smoothstep(1.03, 0.97, r));",
+             "            c += vec3(0.95, 0.93, 0.82) * (0.045 * exp(-r * 0.9) + 0.012 * exp(-r * 0.12));",
+             "        }",
+             "    }",
+             "    // Hills, and two rows of firs before them. (Whole numbers, so that",
+             "    // the row closes on itself all the way round.)",
+             "    float turn = round / 6.283185;",
+             "    float hill = 0.060 + 0.022 * sin(round * 3.0 + 1.0) + 0.012 * sin(round * 8.0) + 0.004 * sin(round * 21.0);",
+             "    if (e < hill) { c = vec3(0.0055, 0.0105, 0.025) * (0.7 + 6.0 * max(e, 0.0)); }",
+             "    if (e < 0.012 + firs(turn * 300.0, 0.055, 1.0)) { c = vec3(0.0022, 0.0046, 0.0105); }",
+             "    if (e < firs(turn * 170.0, 0.070, 2.0)) { c = vec3(0.0009, 0.0019, 0.0042); }",
+             "    // Mist lies at their feet.",
+             "    c = mix(c, vec3(0.010, 0.017, 0.036), smoothstep(0.035, 0.0, e));",
+             "    colour = vec4(c, 1.0);",
+             "}"])
+}
+
+// A corner of something solid: trunk, parcels, snowman, the star, or
+// the snow on the ground.
+fn solid_vertex() : String
+{
+    String s = joined(&["#version 330 core",
+             "layout(location = 0) in vec3 place;",
+             "layout(location = 1) in vec3 normal;",
+             "layout(location = 2) in vec4 tint;       // its colour, and what it is: 1 ordinary, 2 the star, below 1 the ground (and how open to the light)",
+             "out vec3 at;",
+             "out vec3 facing;",
+             "out vec4 paint;",
+             "out vec3 lit;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["void main()",
+             "{",
+             "    vec3 p = place;",
+             "    vec3 n = normal;",
+             "    if (tint.a > 1.5)",
+             "    {",
+             "        // The star turns about the tree's axis.",
+             "        float c = cos(clock.x * 0.6);",
+             "        float s = sin(clock.x * 0.6);",
+             "        p = vec3(p.x * c - p.z * s, p.y, p.x * s + p.z * c);",
+             "        n = vec3(n.x * c - n.z * s, n.y, n.x * s + n.z * c);",
+             "    }",
+             "    at = p;",
+             "    facing = n;",
+             "    paint = tint;",
+             "    lit = tint.a > 1.5 ? vec3(0.0) : pooled(p, n);",
+             "    gl_Position = see(p);",
+             "}"]));
+    s
+}
+
+// A pixel of something solid.
+fn solid_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec3 at;",
+             "in vec3 facing;",
+             "in vec4 paint;",
+             "in vec3 lit;",
+             "out vec4 colour;",
+             "uniform vec4 eye;",
+             "uniform vec4 clock;",
+             "float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }",
+             "void main()",
+             "{",
+             "    vec3 n = normalize(facing);",
+             "    vec3 look = normalize(eye.xyz - at);",
+             "    if (paint.a > 1.5)",
+             "    {",
+             "        float gleam = pow(abs(dot(n, look)), 3.0);",
+             "        colour = vec4(paint.rgb * (0.7 + 1.6 * gleam), 1.0);",
+             "        return;",
+             "    }",
+             "    vec3 moon = normalize(vec3(-0.66, 0.27, -0.70));",
+             "    vec3 light = vec3(0.010, 0.017, 0.036) * (0.6 + 0.4 * n.y) + vec3(0.030, 0.040, 0.062) * max(dot(n, moon), 0.0);",
+             "    if (paint.a < 0.99)",
+             "    {",
+             "        // The ground: crystals that catch the light, and far off the mist.",
+             "        vec3 c = paint.rgb * (light + lit) * paint.a;",
+             "        float far = length(eye.xyz - at);",
+             "        vec2 cell = floor(at.xz * 55.0);",
+             "        float spark = step(0.9965, hash2(cell + floor(look.xz * 14.0)));",
+             "        c += spark * (lit * 2.5 + 0.03) * smoothstep(9.0, 4.0, far);",
+             "        colour = vec4(mix(c, vec3(0.010, 0.017, 0.036), smoothstep(12.0, 36.0, far)), 1.0);",
+             "        return;",
+             "    }",
+             "    vec3 half_way = normalize(look + moon);",
+             "    colour = vec4(paint.rgb * (light + lit) + lit * 0.10 + 0.03 * pow(max(dot(n, half_way), 0.0), 40.0), 1.0);",
+             "}"])
+}
+
+// One end of a fir needle. It is lit by the two lamps nearest to it,
+// which the program found when it built the tree.
+fn needle_vertex() : String
+{
+    String s = joined(&["#version 330 core",
+             "layout(location = 0) in vec4 place;      // where, and how open to the light (2 more if snow lies on it)",
+             "layout(location = 1) in vec4 near;       // the two lamps, and how much each gives",
+             "out vec3 light;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["void main()",
+             "{",
+             "    vec3 p = place.xyz;",
+             "    float far = length(p.xz);",
+             "    p.x += sin(clock.x * 0.9 + p.y * 1.7) * 0.010 * far * p.y * 0.4;",
+             "    p.y += sin(clock.x * 1.3 + p.x * 3.0 + p.z * 2.0) * 0.006 * far;",
+             "    bool snowy = place.w > 1.5;",
+             "    float open = snowy ? place.w - 2.0 : place.w;",
+             "    vec3 skin = snowy ? vec3(0.80, 0.90, 1.0) : mix(vec3(0.05, 0.16, 0.07), vec3(0.12, 0.34, 0.12), open);",
+             "    vec3 lamps = colour_of(near.x) * near.y + colour_of(near.z) * near.w;",
+             "    light = skin * (vec3(0.055, 0.075, 0.11) * open + lamps * 1.5) + lamps * 0.05;",
+             "    gl_Position = see(p);",
+             "}"]));
+    s
+}
+
+fn needle_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec3 light;",
+             "out vec4 colour;",
+             "void main() { colour = vec4(light, 1.0); }"])
+}
+
+// A glass ball: a square facing the camera, on which the next shader
+// paints a sphere.
+fn ball_vertex() : String
+{
+    String s = joined(&["#version 330 core",
+             "layout(location = 0) in vec4 place;      // where, and its radius",
+             "layout(location = 1) in vec4 tint;       // its colour, and the lamp nearest",
+             "flat out vec3 middle;",
+             "flat out vec4 paint;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["void main()",
+             "{",
+             "    middle = place.xyz;",
+             "    paint = tint;",
+             "    vec4 seen = see(place.xyz + (eye.xyz - place.xyz) * place.w / length(eye.xyz - place.xyz));",
+             "    gl_Position = seen;",
+             "    gl_PointSize = 2.0 * place.w * lens.y / seen.w * clock.w * 0.5;",
+             "}"]));
+    s
+}
+
+// A pixel of a glass ball: which way the glass faces there, and what it
+// mirrors that way: the sky, the snow, and the lamps about it.
+fn ball_fragment() : String
+{
+    String s = joined(&["#version 330 core",
+             "flat in vec3 middle;",
+             "flat in vec4 paint;",
+             "out vec4 colour;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["void main()",
+             "{",
+             "    vec2 c = gl_PointCoord * 2.0 - 1.0;",
+             "    float r2 = dot(c, c);",
+             "    if (r2 > 1.0) { discard; }",
+             "    vec3 look = normalize(middle - eye.xyz);",
+             "    vec3 side = normalize(cross(look, vec3(0.0, 1.0, 0.0)));",
+             "    vec3 top = cross(side, look);",
+             "    vec3 n = side * c.x - top * c.y - look * sqrt(1.0 - r2);",
+             "    vec3 mirror = reflect(look, n);",
+             "    vec3 seen = mirror.y > 0.0 ? mix(vec3(0.05, 0.07, 0.13), vec3(0.01, 0.015, 0.04), mirror.y)",
+             "                               : mix(vec3(0.03, 0.04, 0.07), vec3(0.16, 0.15, 0.16), -mirror.y);",
+             "    vec3 soft = vec3(0.05, 0.065, 0.10);",
+             "    vec3 sharp = vec3(0.0);",
+             "    for (int i = -3; i <= 3; i++)",
+             "    {",
+             "        float id = clamp(paint.w + float(i), 0.0, clock.z - 1.0);",
+             "        vec3 to = place_of(id) - middle;",
+             "        float d2 = dot(to, to);",
+             "        vec3 way = to / sqrt(d2);",
+             "        vec3 lamp = colour_of(id);",
+             "        soft += lamp * max(dot(n, way) + 0.2, 0.0) * 0.018 / (d2 + 0.02);",
+             "        sharp += lamp * pow(max(dot(mirror, way), 0.0), 90.0) * 2.2;",
+             "    }",
+             "    vec3 moon = normalize(vec3(-0.66, 0.27, -0.70));",
+             "    sharp += vec3(0.5, 0.55, 0.65) * pow(max(dot(mirror, moon), 0.0), 200.0);",
+             "    float rim = pow(1.0 - sqrt(1.0 - r2), 3.0);",
+             "    colour = vec4(paint.rgb * (soft + seen * 2.2) + sharp + rim * seen, clamp((1.0 - r2) * 6.0, 0.0, 1.0));",
+             "}"]));
+    s
+}
+
+// A lamp itself: a bright point and the shine about it.
+fn bulb_vertex() : String
+{
+    String s = joined(&["#version 330 core",
+             "layout(location = 0) in vec4 place;      // where, and its number",
+             "out vec3 light;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["void main()",
+             "{",
+             "    vec4 seen = see(place.xyz + (eye.xyz - place.xyz) * 0.012);",
+             "    gl_Position = seen;",
+             "    gl_PointSize = max(0.085 * lens.y / seen.w * clock.w * 0.5, 3.0);",
+             "    light = colour_of(place.w);",
+             "}"]));
+    s
+}
+
+fn bulb_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec3 light;",
+             "out vec4 colour;",
+             "void main()",
+             "{",
+             "    vec2 c = gl_PointCoord * 2.0 - 1.0;",
+             "    float r2 = dot(c, c);",
+             "    float core = exp(-r2 * 22.0);",
+             "    float shine = max(exp(-r2 * 4.5) - 0.012, 0.0);",
+             "    colour = vec4(light * (core * 5.0 + shine * 0.8) + dot(light, vec3(0.4)) * core * 2.5, 1.0);",
+             "}"])
+}
+
+// The shine of the star at the top.
+fn beacon_vertex() : String
+{
+    String s = joined(&["#version 330 core"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["void main()",
+             "{",
+             "    vec4 seen = see(vec3(0.0, 4.36, 0.0) + normalize(eye.xyz - vec3(0.0, 4.36, 0.0)) * 0.3);",
+             "    gl_Position = seen;",
+             "    gl_PointSize = 1.9 * lens.y / seen.w * clock.w * 0.5;",
+             "}"]));
+    s
+}
+
+fn beacon_fragment() : String
+{
+    joined(&["#version 330 core",
+             "out vec4 colour;",
+             "uniform vec4 clock;",
+             "void main()",
+             "{",
+             "    vec2 c = gl_PointCoord * 2.0 - 1.0;",
+             "    float r = length(c);",
+             "    float a = atan(c.y, c.x);",
+             "    float rays = pow(abs(cos(a * 4.0 + clock.x * 0.10)), 40.0) + 0.6 * pow(abs(cos(a * 3.0 - clock.x * 0.07)), 60.0);",
+             "    float edge = smoothstep(1.0, 0.3, r);",
+             "    float pulse = 0.9 + 0.1 * sin(clock.x * 2.1);",
+             "    colour = vec4(vec3(1.0, 0.72, 0.30) * edge * pulse * (0.30 * exp(-r * 5.0) + rays * 0.22 * exp(-r * 3.6)), 1.0);",
+             "}"])
+}
+
+// A snowflake. Nothing is kept for it: its number and the time say
+// where it is.
+fn flake_vertex() : String
+{
+    String s = joined(&["#version 330 core",
+             "out vec3 light;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["void main()",
+             "{",
+             "    float id = float(gl_VertexID);",
+             "    float t = clock.x;",
+             "    float speed = 0.35 + 0.45 * hash(id + 0.3);",
+             "    vec3 p;",
+             "    p.y = 8.0 * fract(hash(id + 0.1) - t * speed / 8.0);",
+             "    p.x = hash(id + 0.5) * 20.0 - 10.0 + 0.25 * sin(t * 0.7 + id) + 0.10 * sin(t * 1.9 + id * 1.7);",
+             "    p.z = hash(id + 0.7) * 20.0 - 10.0 + 0.25 * cos(t * 0.6 + id * 1.3);",
+             "    vec4 seen = see(p);",
+             "    float size = (0.016 + 0.022 * hash(id + 0.9)) * lens.y / max(seen.w, 0.1) * clock.w * 0.5;",
+             "    gl_Position = seen.w < 0.6 ? vec4(2.0, 2.0, 2.0, 1.0) : seen;",
+             "    gl_PointSize = clamp(size, 1.5, 40.0);",
+             "    // Near the tree a flake takes the colour of the lamps at its height.",
+             "    float high = clamp((p.y - 0.55) / 3.55, 0.0, 0.99);",
+             "    float along = (1.0 - (1.0 - high) * (1.0 - high)) * clock.z;",
+             "    float off = max(length(p.xz) - 1.5 * (1.0 - high), 0.0);",
+             "    vec3 glow = colour_of(clamp(along, 0.0, clock.z - 1.0)) * 0.30 / (0.25 + off * off);",
+             "    light = (vec3(0.11, 0.13, 0.17) + glow) * smoothstep(0.6, 2.0, seen.w) * min(size / 1.5, 1.0) * smoothstep(8.0, 7.0, p.y);",
+             "}"]));
+    s
+}
+
+fn flake_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec3 light;",
+             "out vec4 colour;",
+             "void main()",
+             "{",
+             "    vec2 c = gl_PointCoord * 2.0 - 1.0;",
+             "    colour = vec4(light * smoothstep(1.0, 0.1, dot(c, c)), 1.0);",
+             "}"])
+}
+
+// The picture at a quarter of its size, each pixel the mean of sixteen.
+// `reach.z` is light too weak to glow.
+fn shrink_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform sampler2D from;",
+             "uniform vec4 reach;",
+             "void main()",
+             "{",
+             "    vec3 c = 0.25 * (texture(from, uv + vec2(-reach.x, -reach.y)).rgb + texture(from, uv + vec2(reach.x, -reach.y)).rgb",
+             "                     + texture(from, uv + vec2(-reach.x, reach.y)).rgb + texture(from, uv + vec2(reach.x, reach.y)).rgb);",
+             "    colour = vec4(max(c - reach.z, 0.0), 1.0);",
+             "}"])
+}
+
+// A blur along one line: nine readings weighted as a bell curve.
+fn blur_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform sampler2D from;",
+             "uniform vec4 reach;",
+             "void main()",
+             "{",
+             "    vec4 sum = texture(from, uv) * 0.227027;",
+             "    sum += (texture(from, uv + reach.xy) + texture(from, uv - reach.xy)) * 0.1945946;",
+             "    sum += (texture(from, uv + 2.0 * reach.xy) + texture(from, uv - 2.0 * reach.xy)) * 0.1216216;",
+             "    sum += (texture(from, uv + 3.0 * reach.xy) + texture(from, uv - 3.0 * reach.xy)) * 0.054054;",
+             "    sum += (texture(from, uv + 4.0 * reach.xy) + texture(from, uv - 4.0 * reach.xy)) * 0.016216;",
+             "    colour = sum;",
+             "}"])
+}
+
+// The finished pixel: its light and the glow about it, through a curve
+// like film's, darker toward the corners.
+fn finish_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform sampler2D scene;",
+             "uniform sampler2D glow;",
+             "uniform sampler2D wide_glow;",
+             "uniform vec4 fade;       // how far the picture has faded in",
+             "void main()",
+             "{",
+             "    vec3 c = texture(scene, uv).rgb + 0.55 * texture(glow, uv).rgb + 0.65 * texture(wide_glow, uv).rgb;",
+             "    vec2 off = uv - 0.5;",
+             "    c *= (1.0 - 0.9 * dot(off, off)) * fade.x;",
+             "    vec3 shown = pow(1.0 - exp(-c * 1.5), vec3(0.5));",
+             "    float grain = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);",
+             "    colour = vec4(shown + (grain - 0.5) / 255.0, 1.0);",
+             "}"])
+}
+
+// All of them, for the tests.
+fn shaders() : Vec<String>
+{
+    Vec<String> all = Vec::new();
+    Vec::push(&mut all, whole_vertex());
+    Vec::push(&mut all, lamps_fragment());
+    Vec::push(&mut all, sky_vertex());
+    Vec::push(&mut all, sky_fragment());
+    Vec::push(&mut all, solid_vertex());
+    Vec::push(&mut all, solid_fragment());
+    Vec::push(&mut all, needle_vertex());
+    Vec::push(&mut all, needle_fragment());
+    Vec::push(&mut all, ball_vertex());
+    Vec::push(&mut all, ball_fragment());
+    Vec::push(&mut all, bulb_vertex());
+    Vec::push(&mut all, bulb_fragment());
+    Vec::push(&mut all, beacon_vertex());
+    Vec::push(&mut all, beacon_fragment());
+    Vec::push(&mut all, flake_vertex());
+    Vec::push(&mut all, flake_fragment());
+    Vec::push(&mut all, shrink_fragment());
+    Vec::push(&mut all, blur_fragment());
+    Vec::push(&mut all, finish_fragment());
+    all
+}
+
+// --------------------------------------------------------------- the card
+
+// The window and its OpenGL context: C's objects, destroyed in the
+// reverse of the order they were made. Everything made on the card goes
+// with the context.
+resource struct Card
+{
+    rawptr<u8> window;
+    rawptr<u8> context;
+}
+
+fn Card::drop(ref<Card, exclusive> self)
+{
+    unsafe
+    {
+        SDL_GL_DeleteContext(self.context);
+        SDL_DestroyWindow(self.window);
+        SDL_Quit();
+    }
+}
+
+fn sdl_error() : String
+{
+    unsafe
+    {
+        if (Ok(s) = String::from_c(SDL_GetError())) { return s; }
+    }
+    String::new()
+}
+
+// A window with OpenGL 3.3 behind it, or the whole screen. `hidden` is
+// for the runs that only save a picture or check: the card works just
+// the same for a window that is never shown.
+fn Card::open(bool hidden, bool full) : Result<Card, String>
+{
+    unsafe
+    {
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) { return Err(sdl_error()); }
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        u32 flags = if (hidden) { SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN } else { SDL_WINDOW_OPENGL };
+        if (full) { flags = flags | SDL_WINDOW_FULLSCREEN_DESKTOP; }
+        rawptr<u8> window = SDL_CreateWindow(str_ptr("Christmas tree"), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720, flags);
+        if (is_null(window))
+        {
+            String e = sdl_error();
+            SDL_Quit();
+            return Err(e);
+        }
+        rawptr<u8> context = SDL_GL_CreateContext(window);
+        if (is_null(context))
+        {
+            String e = sdl_error();
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return Err(e);
+        }
+        // A new picture each time the screen is ready for one, and no oftener.
+        SDL_GL_SetSwapInterval(if (hidden) { 0 } else { 1 });
+        Ok(Card { .window = window, .context = context })
+    }
+}
+
+// What the card calls itself and its OpenGL.
+fn card_name() : String
+{
+    String s = String::new();
+    unsafe
+    {
+        if (Ok(r) = String::from_c(glGetString(GL_RENDERER))) { String::append(&mut s, &r); }
+        String::append(&mut s, ", OpenGL ");
+        if (Ok(v) = String::from_c(glGetString(GL_VERSION))) { String::append(&mut s, &v); }
+    }
+    s
+}
+
+// A shader compiled by the card's driver, or what the driver said of it.
+fn shader(u32 kind, ref<String, shared> text) : Result<u32, String>
+{
+    slice<u8, shared> bytes = StringView::as_bytes(text);
+    rawptr<u8> start = rawptr_of(&bytes[0]);
+    i32 length = narrow<i32>(slice_len(bytes));
+    unsafe
+    {
+        u32 s = glCreateShader(kind);
+        glShaderSource(s, 1, rawptr_of(&start), rawptr_of(&length));
+        glCompileShader(s);
+        i32 fine = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, rawptr_of(&mut fine));
+        if (fine == 0)
+        {
+            array<u8, 2048> said = [0; 2048];
+            glGetShaderInfoLog(s, 2047, null_rawptr<i32>(), rawptr_of(&mut said[0]));
+            String e = "a shader would not compile: ";
+            if (Ok(t) = String::from_c(rawptr_of(&said[0]))) { String::append(&mut e, &t); }
+            return Err(e);
+        }
+        Ok(s)
+    }
+}
+
+// A vertex shader and a fragment shader joined into a program.
+fn program(String vertex, String fragment) : Result<u32, String>
+{
+    u32 v = shader(GL_VERTEX_SHADER, &vertex)?;
+    u32 f = shader(GL_FRAGMENT_SHADER, &fragment)?;
+    unsafe
+    {
+        u32 p = glCreateProgram();
+        glAttachShader(p, v);
+        glAttachShader(p, f);
+        glLinkProgram(p);
+        i32 fine = 0;
+        glGetProgramiv(p, GL_LINK_STATUS, rawptr_of(&mut fine));
+        if (fine == 0)
+        {
+            array<u8, 2048> said = [0; 2048];
+            glGetProgramInfoLog(p, 2047, null_rawptr<i32>(), rawptr_of(&mut said[0]));
+            String e = "a program would not link: ";
+            if (Ok(t) = String::from_c(rawptr_of(&said[0]))) { String::append(&mut e, &t); }
+            return Err(e);
+        }
+        Ok(p)
+    }
+}
+
+// Four numbers given to a program in use, under a name its shaders know.
+fn give(u32 p, str name, f64 x, f64 y, f64 z, f64 w)
+{
+    unsafe
+    {
+        glUniform4f(glGetUniformLocation(p, str_ptr(name)), to_float<f32>(x), to_float<f32>(y), to_float<f32>(z), to_float<f32>(w));
+    }
+}
+
+// Which texture unit a program reads under a name.
+fn give_unit(u32 p, str name, i32 unit)
+{
+    unsafe
+    {
+        glUniform1i(glGetUniformLocation(p, str_ptr(name)), unit);
+    }
+}
+
+// A picture on the card, w by h, of the kind `inner`, read smoothly
+// between its pixels or not.
+fn new_texture(i32 w, i32 h, u32 inner, bool smooth) : u32
+{
+    u32 t = 0;
+    unsafe
+    {
+        glGenTextures(1, rawptr_of(&mut t));
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexImage2D(GL_TEXTURE_2D, 0, narrow<i32>(inner), w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, null_rawptr<u8>());
+        i32 how = narrow<i32>(if (smooth) { GL_LINEAR } else { GL_NEAREST });
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, how);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, how);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, narrow<i32>(GL_CLAMP_TO_EDGE));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, narrow<i32>(GL_CLAMP_TO_EDGE));
+    }
+    t
+}
+
+// Something to draw into that is a texture and not the window.
+fn new_target(u32 texture) : Result<u32, String>
+{
+    u32 f = 0;
+    unsafe
+    {
+        glGenFramebuffers(1, rawptr_of(&mut f));
+        glBindFramebuffer(GL_FRAMEBUFFER, f);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            return Err("the card will not draw into a texture of floats");
+        }
+    }
+    Ok(f)
+}
+
+fn new_list() : u32
+{
+    u32 a = 0;
+    unsafe
+    {
+        glGenVertexArrays(1, rawptr_of(&mut a));
+        glBindVertexArray(a);
+    }
+    a
+}
+
+// How much is asked of the card: samples to a pixel, and the picture's
+// size in hundredths of the window's.
+struct Quality
+{
+    i32 samples;
+    i32 size;
+}
+
+const usize QUALITIES = 5;
+
+fn quality(usize i) : Quality
+{
+    array<Quality, QUALITIES> all = [Quality { .samples = 4, .size = 100 }, Quality { .samples = 2, .size = 100 },
+                                     Quality { .samples = 2, .size = 75 }, Quality { .samples = 0, .size = 75 },
+                                     Quality { .samples = 0, .size = 50 }];
+    all[i]
+}
+
+// What pictures are drawn into, all of a size that goes with the window.
+struct Plates
+{
+    i32 out_w;
+    i32 out_h;
+    i32 w;
+    i32 h;
+    array<u32, 2> solid;    // the picture with its samples, and its depths
+    u32 solid_to;
+    u32 scene;              // the picture with the samples made one
+    u32 scene_to;
+    array<u32, 2> glow;
+    array<u32, 2> glow_to;
+    array<u32, 2> wide;
+    array<u32, 2> wide_to;
+}
+
+fn Plates::new(i32 out_w, i32 out_h, Quality q) : Result<Plates, String>
+{
+    i32 w = max(out_w * q.size / 100, 16);
+    i32 h = max(out_h * q.size / 100, 16);
+    u32 scene = new_texture(w, h, GL_RGBA16F, true);
+    u32 scene_to = new_target(scene)?;
+    array<u32, 2> glow = [new_texture(w / 4, h / 4, GL_RGBA16F, true), new_texture(w / 4, h / 4, GL_RGBA16F, true)];
+    array<u32, 2> glow_to = [new_target(glow[0])?, new_target(glow[1])?];
+    array<u32, 2> wide = [new_texture(w / 16, h / 16, GL_RGBA16F, true), new_texture(w / 16, h / 16, GL_RGBA16F, true)];
+    array<u32, 2> wide_to = [new_target(wide[0])?, new_target(wide[1])?];
+    array<u32, 2> solid = [0; 2];
+    u32 solid_to = 0;
+    unsafe
+    {
+        glGenRenderbuffers(2, rawptr_of(&mut solid[0]));
+        glBindRenderbuffer(GL_RENDERBUFFER, solid[0]);
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, q.samples, GL_RGBA16F, w, h);
+        glBindRenderbuffer(GL_RENDERBUFFER, solid[1]);
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, q.samples, GL_DEPTH_COMPONENT24, w, h);
+        glGenFramebuffers(1, rawptr_of(&mut solid_to));
+        glBindFramebuffer(GL_FRAMEBUFFER, solid_to);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, solid[0]);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, solid[1]);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { return Err("the card will not draw a picture of floats with depth"); }
+    }
+    Ok(Plates { .out_w = out_w, .out_h = out_h, .w = w, .h = h, .solid = solid, .solid_to = solid_to, .scene = scene, .scene_to = scene_to,
+                .glow = glow, .glow_to = glow_to, .wide = wide, .wide_to = wide_to })
+}
+
+// The card's memory given back, before plates of another size are made.
+fn Plates::free(Plates p)
+{
+    array<u32, 5> textures = [p.scene, p.glow[0], p.glow[1], p.wide[0], p.wide[1]];
+    array<u32, 6> targets = [p.solid_to, p.scene_to, p.glow_to[0], p.glow_to[1], p.wide_to[0], p.wide_to[1]];
+    array<u32, 2> solid = p.solid;
+    unsafe
+    {
+        glDeleteFramebuffers(6, rawptr_of(&targets[0]));
+        glDeleteTextures(5, rawptr_of(&textures[0]));
+        glDeleteRenderbuffers(2, rawptr_of(&solid[0]));
+    }
+}
+
+// Corners on the card: the list that feeds a shader, and how many.
+struct Mesh
+{
+    u32 list;
+    i32 count;
+}
+
+// `data` sent to the card, `sizes` saying how many numbers each of a
+// corner's parts has (none after the first 0).
+fn Mesh::new(slice<f32, shared> data, array<i32, 3> sizes) : Mesh
+{
+    i32 stride = sizes[0] + sizes[1] + sizes[2];
+    u32 list = new_list();
+    u32 buffer = 0;
+    i32 from = 0;
+    unsafe
+    {
+        glGenBuffers(1, rawptr_of(&mut buffer));
+        glBindBuffer(GL_ARRAY_BUFFER, buffer);
+        glBufferData(GL_ARRAY_BUFFER, narrow<i64>(slice_len(data) * 4), reinterpret_ptr<u8>(rawptr_of(&data[0])), GL_STATIC_DRAW);
+        foreach (i in 0..3: usize)
+        {
+            if (sizes[i] == 0) { break; }
+            glEnableVertexAttribArray(narrow<u32>(i));
+            glVertexAttribPointer(narrow<u32>(i), sizes[i], GL_FLOAT, 0, stride * 4, rawptr_from_address<u8>(narrow<usize>(from * 4)));
+            from += sizes[i];
+        }
+    }
+    Mesh { .list = list, .count = narrow<i32>(slice_len(data)) / stride }
+}
+
+// Everything of ours on the card, by the names the card gave.
+struct Gpu
+{
+    u32 lamp_show;          // the programs
+    u32 sky;
+    u32 solid;
+    u32 needle;
+    u32 ball;
+    u32 bulb;
+    u32 beacon;
+    u32 flake;
+    u32 shrink;
+    u32 blur;
+    u32 finish;
+    Mesh nothing;           // for shaders that need no corners given
+    Mesh solids;
+    Mesh green;
+    Mesh balls;
+    Mesh bulbs;
+    u32 lamp_at;            // where the lamps are, and their colours just now
+    u32 lamp_now;
+    u32 lamp_now_to;
+}
+
+fn Gpu::new() : Result<Gpu, String>
+{
+    Vec<f32> lamp = lamps();
+    u32 lamp_at = new_texture(narrow<i32>(LAMPS), 1, GL_RGBA32F, false);
+    unsafe
+    {
+        glTexImage2D(GL_TEXTURE_2D, 0, narrow<i32>(GL_RGBA32F), narrow<i32>(LAMPS), 1, 0, GL_RGBA, GL_FLOAT, reinterpret_ptr<u8>(rawptr_of(&lamp[0])));
+        glEnable(GL_PROGRAM_POINT_SIZE);
+    }
+    u32 lamp_now = new_texture(narrow<i32>(LAMPS), 1, GL_RGBA16F, false);
+    u32 lamp_now_to = new_target(lamp_now)?;
+    Gpu g = Gpu { .lamp_show = program(whole_vertex(), lamps_fragment())?, .sky = program(sky_vertex(), sky_fragment())?,
+                  .solid = program(solid_vertex(), solid_fragment())?, .needle = program(needle_vertex(), needle_fragment())?,
+                  .ball = program(ball_vertex(), ball_fragment())?, .bulb = program(bulb_vertex(), bulb_fragment())?,
+                  .beacon = program(beacon_vertex(), beacon_fragment())?, .flake = program(flake_vertex(), flake_fragment())?,
+                  .shrink = program(whole_vertex(), shrink_fragment())?, .blur = program(whole_vertex(), blur_fragment())?,
+                  .finish = program(whole_vertex(), finish_fragment())?, .nothing = Mesh { .list = new_list(), .count = 0 },
+                  .solids = Mesh::new(&solids(), [3, 3, 4]), .green = Mesh::new(&green(&lamp), [4, 4, 0]),
+                  .balls = Mesh::new(&balls(&lamp), [4, 4, 0]), .bulbs = Mesh::new(&lamp, [4, 0, 0]), .lamp_at = lamp_at,
+                  .lamp_now = lamp_now, .lamp_now_to = lamp_now_to };
+    unsafe
+    {
+        if (glGetError() != 0) { return Err("the card refused something while being set up"); }
+    }
+    Ok(g)
+}
+
+fn bind(i32 unit, u32 texture)
+{
+    unsafe
+    {
+        glActiveTexture(GL_TEXTURE0 + narrow<u32>(unit));
+        glBindTexture(GL_TEXTURE_2D, texture);
+    }
+}
+
+// A program put to use, told the time, the camera and the lamps.
+fn ready(ref<Gpu, shared> g, u32 p, ref<Camera, shared> c, f64 t, f64 show, i32 high)
+{
+    unsafe { glUseProgram(p); }
+    give(p, "eye", c.eye.x, c.eye.y, c.eye.z, 0.0);
+    give(p, "right", c.right.x, c.right.y, c.right.z, 0.0);
+    give(p, "up", c.up.x, c.up.y, c.up.z, 0.0);
+    give(p, "ahead", c.ahead.x, c.ahead.y, c.ahead.z, 0.0);
+    give(p, "lens", c.across, c.down, (FAR + NEAR) / (FAR - NEAR), -2.0 * FAR * NEAR / (FAR - NEAR));
+    give(p, "clock", t, show, to_float<f64>(LAMPS), to_float<f64>(high));
+    give_unit(p, "lamp_at", 0);
+    give_unit(p, "lamp_now", 1);
+}
+
+fn run(Mesh m, u32 shape, i32 count)
+{
+    unsafe
+    {
+        glBindVertexArray(m.list);
+        glDrawArrays(shape, 0, count);
+    }
+}
+
+// One shader run over every pixel of a target w by h, reading `from`.
+fn Gpu::pass(ref<Gpu, shared> g, u32 p, u32 from, u32 to, i32 w, i32 h, f64 reach_x, f64 reach_y, f64 weak)
+{
+    unsafe
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, to);
+        glViewport(0, 0, w, h);
+        glUseProgram(p);
+    }
+    give(p, "reach", reach_x, reach_y, weak, 0.0);
+    give_unit(p, "from", 0);
+    bind(0, from);
+    run(g.nothing, GL_TRIANGLES, 3);
+}
+
+// The picture at time `t`, with the light show `show` seconds in, drawn
+// into `target` (0 is the window).
+fn Gpu::paint(ref<Gpu, shared> g, ref<Plates, shared> p, u32 target, f64 t, f64 show)
+{
+    Camera c = Camera::at(t, to_float<f64>(p.out_w) / to_float<f64>(p.out_h));
+    unsafe
+    {
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        glBindFramebuffer(GL_FRAMEBUFFER, g.lamp_now_to);
+        glViewport(0, 0, narrow<i32>(LAMPS), 1);
+    }
+    ready(g, g.lamp_show, &c, t, show, p.h);
+    run(g.nothing, GL_TRIANGLES, 3);
+    bind(1, g.lamp_now);
+    bind(0, g.lamp_at);
+
+    // What hides what is behind it, nearest things kept.
+    unsafe
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, p.solid_to);
+        glViewport(0, 0, p.w, p.h);
+        glDepthMask(1);
+        glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
+        glEnable(GL_DEPTH_TEST);
+    }
+    ready(g, g.solid, &c, t, show, p.h);
+    run(g.solids, GL_TRIANGLES, g.solids.count);
+    unsafe { glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE); }
+    ready(g, g.ball, &c, t, show, p.h);
+    run(g.balls, GL_POINTS, g.balls.count);
+    unsafe { glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE); }
+    ready(g, g.needle, &c, t, show, p.h);
+    run(g.green, GL_LINES, g.green.count);
+    // The sky last, at the far end, so that only pixels still empty are worked out.
+    ready(g, g.sky, &c, t, show, p.h);
+    run(g.nothing, GL_TRIANGLES, 3);
+
+    // What only adds light.
+    unsafe
+    {
+        glDepthMask(0);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
+    }
+    ready(g, g.bulb, &c, t, show, p.h);
+    run(g.bulbs, GL_POINTS, g.bulbs.count);
+    ready(g, g.flake, &c, t, show, p.h);
+    run(g.nothing, GL_POINTS, narrow<i32>(FLAKES));
+    ready(g, g.beacon, &c, t, show, p.h);
+    run(g.nothing, GL_POINTS, 1);
+    unsafe
+    {
+        glDisable(GL_BLEND);
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(1);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, p.solid_to);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, p.scene_to);
+        glBlitFramebuffer(0, 0, p.w, p.h, 0, 0, p.w, p.h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+
+    // The glow, a quarter the size, and the wide glow, a sixteenth.
+    i32 qw = p.w / 4;
+    i32 qh = p.h / 4;
+    i32 ew = p.w / 16;
+    i32 eh = p.h / 16;
+    f64 qx = 1.0 / to_float<f64>(qw);
+    f64 qy = 1.0 / to_float<f64>(qh);
+    f64 ex = 1.0 / to_float<f64>(ew);
+    f64 ey = 1.0 / to_float<f64>(eh);
+    Gpu::pass(g, g.shrink, p.scene, p.glow_to[0], qw, qh, qx * 0.25, qy * 0.25, 0.10);
+    Gpu::pass(g, g.blur, p.glow[0], p.glow_to[1], qw, qh, qx, 0.0, 0.0);
+    Gpu::pass(g, g.blur, p.glow[1], p.glow_to[0], qw, qh, 0.0, qy, 0.0);
+    Gpu::pass(g, g.shrink, p.glow[0], p.wide_to[0], ew, eh, qx, qy, 0.0);
+    Gpu::pass(g, g.blur, p.wide[0], p.wide_to[1], ew, eh, ex, 0.0, 0.0);
+    Gpu::pass(g, g.blur, p.wide[1], p.wide_to[0], ew, eh, 0.0, ey, 0.0);
+
+    unsafe
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, target);
+        glViewport(0, 0, p.out_w, p.out_h);
+        glUseProgram(g.finish);
+    }
+    give(g.finish, "fade", clamp(t / 3.0, 0.0, 1.0), 0.0, 0.0, 0.0);
+    give_unit(g.finish, "scene", 0);
+    give_unit(g.finish, "glow", 1);
+    give_unit(g.finish, "wide_glow", 2);
+    bind(2, p.wide[0]);
+    bind(1, p.glow[0]);
+    bind(0, p.scene);
+    run(g.nothing, GL_TRIANGLES, 3);
+}
+
+// Waits until the card has done all it was asked, asleep: OpenGL's own
+// call for this keeps a processor spinning with some drivers.
+fn settle()
+{
+    unsafe
+    {
+        rawptr<u8> fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (is_null(fence)) { return; }
+        while (glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0) == GL_TIMEOUT_EXPIRED) { sleep_ms(1); }
+        glDeleteSync(fence);
+    }
+}
+
+// A picture fetched back from `target`, w by h, top row first, a pixel
+// as 0xFFRRGGBB.
+fn fetch(u32 target, usize w, usize h) : Vec<u32>
+{
+    Vec<u8> bytes = Vec::filled(w * h * 4, 0: u8);
+    unsafe
+    {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, target);
+        glReadPixels(0, 0, narrow<i32>(w), narrow<i32>(h), GL_RGBA, GL_UNSIGNED_BYTE, rawptr_of(&mut bytes[0]));
+    }
+    Vec<u32> px = Vec::filled(w * h, 0: u32);
+    slice<u8, shared> from = &bytes;
+    slice<u32, exclusive> to = &mut px;
+    foreach (y in 0..h)
+    {
+        // The card's first row is the bottom one.
+        usize row = (h - 1 - y) * w * 4;
+        foreach (x in 0..w)
+        {
+            usize at = row + x * 4;
+            to[y * w + x] = 0xFF000000 | (widen<u32>(from[at]) << 16) | (widen<u32>(from[at + 1]) << 8) | widen<u32>(from[at + 2]);
+        }
+    }
+    px
+}
+
+// A picture as a binary PPM file: a short text header, then red, green
+// and blue for each pixel.
+fn ppm(slice<u32, shared> px, usize w) : Vec<u8>
+{
+    String head = String::new();
+    String::appendf(&mut head, "P6\n%d %d\n255\n", w, slice_len(px) / w);
+    Vec<u8> out = Vec::from_slice(StringView::as_bytes(&head));
+    foreach (p in px)
+    {
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 16));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 8));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p));
+    }
+    out
+}
+
+fn save(StringView path, slice<u32, shared> px, usize w) : Result<void, FileError>
+{
+    File f = File::create(path)?;
+    File::write(&mut f, &ppm(px, w))?;
+    File::close(f)
+}
+
+// ------------------------------------------------------------- the program
+
+enum Input
+{
+    Leave,
+    Key(i32),
+    Other,
+}
+
+// What an SDL_Event's bytes say: its kind in the first four; for a key,
+// whether it is only being held down at byte 13 and its code at byte 20.
+fn decode(slice<u8, shared> e) : Input
+{
+    u32 kind = read_le<u32>(e, 0);
+    if (kind == SDL_QUIT) { return Input::Leave; }
+    if (kind == SDL_KEYDOWN && e[13] == 0) { return Input::Key(read_le<i32>(e, 20)); }
+    Input::Other
+}
+
+fn next_input() : Option<Input>
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    i32 got = 0;
+    unsafe
+    {
+        got = SDL_PollEvent(reinterpret_ptr<u8>(rawptr_of(&mut e)));
+    }
+    if (got == 0) { return None; }
+    Some(decode(&e))
+}
+
+fn arg_number(usize i, f64 otherwise) : f64
+{
+    if (i < arg_count())
+    {
+        if (Ok(text) = arg(i))
+        {
+            if (Ok(n) = StringView::parse<f64>(&text)) { return n; }
+        }
+    }
+    otherwise
+}
+
+// Leaves with a message if there is no window, no card, or a card that
+// cannot do this.
+fn need<T>(Result<T, String> r) : T
+{
+    match (r)
+    {
+        Ok(x) : x,
+        Err(e) : {
+            eprintf("xmastree: %s\n", &e);
+            exit(1)
+        },
+    }
+}
+
+// Is the lamp show's second `show` moved on to the start of the next way?
+fn next_way(f64 show) : f64
+{
+    (floor(show / WAY) + 1.0) * WAY
+}
+
+// Whether the last pictures came too slowly, `ns` for `n` of them, for a
+// screen that shows sixty a second: more than a quarter late on average.
+fn too_slow(u64 ns, u64 n) : bool
+{
+    n > 0 && ns / n > 20800000
+}
+
+fn shot(f64 t, StringView path, i32 w, i32 h)
+{
+    Card card = need(Card::open(true, false));
+    Gpu g = need(Gpu::new());
+    Plates p = need(Plates::new(w, h, quality(0)));
+    u32 done = new_texture(w, h, GL_RGBA8, false);
+    u32 done_to = need(new_target(done));
+    Gpu::paint(&g, &p, done_to, t, t);
+    if (Err(e) = save(path, &fetch(done_to, narrow<usize>(w), narrow<usize>(h)), narrow<usize>(w)))
+    {
+        eprintf("xmastree: %s: %s\n", path, FileError::text(&e));
+        exit(1);
+    }
+}
+
+// `./xmastree film SECONDS`: the show from its beginning, sixty pictures to
+// the second however long each takes to draw, for a program that makes
+// video of them. They go to standard output, 1920 by 1080, four bytes to
+// a pixel, red first, the bottom row first; film.sh says the rest.
+fn film(f64 seconds)
+{
+    if (terminal())
+    {
+        eprintf("xmastree: film writes pictures for another program to read: see film.sh\n");
+        exit(1);
+    }
+    Card card = need(Card::open(true, false));
+    Gpu g = need(Gpu::new());
+    Plates p = need(Plates::new(1920, 1080, Quality { .samples = 4, .size = 100 }));
+    u32 done = new_texture(1920, 1080, GL_RGBA8, false);
+    u32 done_to = need(new_target(done));
+    usize size = 1920 * 1080 * 4;
+    Vec<u8> bytes = Vec::filled(size, 0: u8);
+    foreach (n in 0..to_int<usize>(floor(seconds * 60.0)))
+    {
+        f64 t = to_float<f64>(n) / 60.0;
+        Gpu::paint(&g, &p, done_to, t, t);
+        unsafe
+        {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, done_to);
+            glReadPixels(0, 0, 1920, 1080, GL_RGBA, GL_UNSIGNED_BYTE, rawptr_of(&mut bytes[0]));
+        }
+        usize sent = 0;
+        while (sent < size)
+        {
+            isize wrote = 0;
+            unsafe { wrote = stdout_write(rawptr_of(&bytes[sent]), size - sent); }
+            if (wrote <= 0)
+            {
+                eprintf("xmastree: the pictures are no longer being read\n");
+                exit(1);
+            }
+            sent += narrow<usize>(wrote);
+        }
+    }
+}
+
+// Whether standard output is a terminal, which pictures would only upset.
+fn terminal() : bool
+{
+    i32 yes = 0;
+    unsafe { yes = isatty(1); }
+    yes != 0
+}
+
+fn brightness(u32 p) : u32
+{
+    ((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255)
+}
+
+// `xmastree check`: the card asked for pictures nobody sees. Whether
+// the lamps it draws are where the camera's sums in CobaltC say, whether
+// the picture changes with time, and how long it takes at each quality.
+fn check() : bool
+{
+    Card card = need(Card::open(true, false));
+    u64 began = monotonic_ns();
+    Gpu g = need(Gpu::new());
+    settle();
+    printf("card: %s\n", &card_name());
+    printf("tree: %d needles, %d lamps, %d balls, %d triangles; built and sent in %d ms\n", g.green.count / 2, LAMPS, BALLS, g.solids.count / 3,
+           (monotonic_ns() - began) / 1000000);
+    bool good = true;
+    i32 w = 1920;
+    i32 h = 1080;
+    u32 done = new_texture(w, h, GL_RGBA8, false);
+    u32 done_to = need(new_target(done));
+    Vec<u32> first = Vec::new();
+    foreach (i in 0..QUALITIES)
+    {
+        Quality q = quality(i);
+        Plates p = need(Plates::new(w, h, q));
+        Gpu::paint(&g, &p, done_to, 30.0, 30.0);
+        settle();
+        began = monotonic_ns();
+        foreach (n in 0..40) { Gpu::paint(&g, &p, done_to, 30.0 + to_float<f64>(n) * 0.5, 30.0); }
+        settle();
+        printf("%d samples, %3d%% of the size: %5.1f ms a picture\n", q.samples, q.size, to_float<f64>(monotonic_ns() - began) / 4.0e7);
+        if (i == 0)
+        {
+            Gpu::paint(&g, &p, done_to, 30.0, 30.0);
+            first = fetch(done_to, narrow<usize>(w), narrow<usize>(h));
+            Gpu::paint(&g, &p, done_to, 33.0, 33.0);
+            Vec<u32> later = fetch(done_to, narrow<usize>(w), narrow<usize>(h));
+            usize changed = 0;
+            foreach (k in 0..Vec::len(&first)) { if (first[k] != later[k]) { changed += 1; } }
+            printf("three seconds later %d of %d pixels differ\n", changed, Vec::len(&first));
+            if (changed < Vec::len(&first) / 4) { good = false; }
+        }
+        Plates::free(p);
+    }
+
+    // The way shown at 30 seconds is the rainbow, in which every lamp is
+    // lit: those on the camera's side should be bright spots.
+    Camera c = Camera::at(30.0, to_float<f64>(w) / to_float<f64>(h));
+    Vec<f32> lamp = lamps();
+    usize looked = 0;
+    usize bright = 0;
+    foreach (i in 0..LAMPS)
+    {
+        P3 at = p3(to_float<f64>(lamp[i * 4]), to_float<f64>(lamp[i * 4 + 1]), to_float<f64>(lamp[i * 4 + 2]));
+        P3 out = unit(p3(at.x, 0.0, at.z));
+        if (dot(out, unit(p3(c.eye.x, 0.0, c.eye.z))) < 0.6) { continue; }
+        P3 s = Camera::see(&c, at, to_float<f64>(w), to_float<f64>(h));
+        if (s.x < 1.0 || s.y < 1.0 || s.x > to_float<f64>(w - 2) || s.y > to_float<f64>(h - 2)) { continue; }
+        looked += 1;
+        if (brightness(first[to_int<usize>(s.y) * narrow<usize>(w) + to_int<usize>(s.x)]) > 420) { bright += 1; }
+    }
+    printf("lamps toward the camera: %d, of which %d are bright where they should be\n", looked, bright);
+    if (looked < 100 || bright * 100 < looked * 85) { good = false; }
+    unsafe
+    {
+        u32 e = glGetError();
+        if (e != 0)
+        {
+            printf("the card reported error 0x%x\n", e);
+            good = false;
+        }
+    }
+    printf("%s\n", if (good) { "all agreed" } else { "SOMETHING DID NOT AGREE" });
+    good
+}
+
+// The size of what is drawn in the window.
+fn Card::size(ref<Card, shared> c) : array<i32, 2>
+{
+    i32 w = 0;
+    i32 h = 0;
+    unsafe { SDL_GL_GetDrawableSize(c.window, rawptr_of(&mut w), rawptr_of(&mut h)); }
+    [max(w, 16), max(h, 16)]
+}
+
+fn main()
+{
+    bool full = true;
+    if (arg_count() > 0)
+    {
+        if (Ok(word) = arg(0))
+        {
+            if (word == "check")
+            {
+                if (!check()) { exit(1); }
+                return;
+            }
+            if (word == "shot" && arg_count() > 2)
+            {
+                if (Ok(path) = arg(2))
+                {
+                    shot(arg_number(1, 20.0), &path, to_int<i32>(clamp(arg_number(3, 1920.0), 64.0, 4096.0)),
+                         to_int<i32>(clamp(arg_number(4, 1080.0), 64.0, 4096.0)));
+                }
+                return;
+            }
+            if (word == "film")
+            {
+                film(clamp(arg_number(1, 168.0), 1.0, 3600.0));
+                return;
+            }
+            if (word == "window") { full = false; }
+            else
+            {
+                eprintf("usage: xmastree [window | check | shot SECONDS FILE.ppm [WIDTH HEIGHT] | film SECONDS]\n");
+                exit(1);
+            }
+        }
+    }
+
+    Card card = need(Card::open(false, full));
+    unsafe { SDL_ShowCursor(if (full) { 0 } else { 1 }); }
+    Gpu g = need(Gpu::new());
+    usize level = 0;
+    array<i32, 2> size = Card::size(&card);
+    Plates plates = need(Plates::new(size[0], size[1], quality(level)));
+
+    f64 t = 0.0;
+    f64 show = 0.0;
+    bool paused = false;
+    bool leaving = false;
+    u64 last = monotonic_ns();
+    u64 slow_ns = 0;            // how long the last pictures took, and how many
+    u64 slow_n = 0;
+    u64 settling = 30;          // pictures not counted, after a change
+    while (!leaving)
+    {
+        while (Some(input) = next_input())
+        {
+            match (input)
+            {
+                Input::Leave : { leaving = true; },
+                Input::Key(key) : {
+                    if (key == KEY_ESC || key == KEY_Q) { leaving = true; }
+                    else if (key == KEY_SPACE) { show = next_way(show); }
+                    else if (key == KEY_P) { paused = !paused; }
+                    else if (key == KEY_F)
+                    {
+                        full = !full;
+                        unsafe
+                        {
+                            SDL_SetWindowFullscreen(card.window, if (full) { SDL_WINDOW_FULLSCREEN_DESKTOP } else { 0 });
+                            SDL_ShowCursor(if (full) { 0 } else { 1 });
+                        }
+                    }
+                },
+                Input::Other : {},
+            }
+        }
+        u64 now = monotonic_ns();
+        u64 took = now - last;
+        last = now;
+        f64 seconds = min(to_float<f64>(took) / 1.0e9, 0.1);
+        if (!paused)
+        {
+            t += seconds;
+            show += seconds;
+        }
+
+        // Ninety pictures at a time: if they came late, ask less.
+        if (settling > 0) { settling -= 1; }
+        else
+        {
+            slow_ns += took;
+            slow_n += 1;
+        }
+        bool again = false;
+        if (slow_n >= 90)
+        {
+            if (too_slow(slow_ns, slow_n) && level + 1 < QUALITIES)
+            {
+                level += 1;
+                again = true;
+            }
+            slow_ns = 0;
+            slow_n = 0;
+        }
+        array<i32, 2> is_now = Card::size(&card);
+        if (is_now[0] != plates.out_w || is_now[1] != plates.out_h) { again = true; }
+        if (again)
+        {
+            Plates::free(plates);
+            plates = need(Plates::new(is_now[0], is_now[1], quality(level)));
+            settling = 30;
+            slow_ns = 0;
+            slow_n = 0;
+        }
+
+        Gpu::paint(&g, &plates, 0, t, show);
+        unsafe { SDL_GL_SwapWindow(card.window); }
+    }
+    printf("%d by %d, at the end %d samples and %d%% of the size\n", plates.out_w, plates.out_h, quality(level).samples, quality(level).size);
+}
+
+// ------------------------------------------------------------------ tests
+
+unittest "the string of lamps climbs the tree and lies on its outside"
+{
+    Vec<f32> lamp = lamps();
+    assert(Vec::len(&lamp) == LAMPS * 4);
+    f64 gap = 0.0;
+    foreach (i in 0..LAMPS)
+    {
+        f64 x = to_float<f64>(lamp[i * 4]);
+        f64 y = to_float<f64>(lamp[i * 4 + 1]);
+        f64 z = to_float<f64>(lamp[i * 4 + 2]);
+        assert(to_float<f64>(lamp[i * 4 + 3]) == to_float<f64>(i));
+        assert(y > FOOT - 0.03 && y < FOOT + TALL + 0.03);
+        f64 r = sqrt(x * x + z * z);
+        f64 want = reach(clamp((y - FOOT) / TALL, 0.0, 1.0));
+        assert(r > want - 0.05 && r < want + 0.13, "lamp %d: %f from the trunk, the green reaches %f", i, r, want);
+        // Even spacing, but for the last few round the tip.
+        if (i > 0 && i < LAMPS * 9 / 10)
+        {
+            f64 dx = x - to_float<f64>(lamp[i * 4 - 4]);
+            f64 dz = z - to_float<f64>(lamp[i * 4 - 2]);
+            gap = max(gap, sqrt(dx * dx + dz * dz));
+        }
+    }
+    assert(gap < 0.2, "widest gap %f", gap);
+}
+
+unittest "a needle's two lamps are the nearest there are"
+{
+    Vec<f32> lamp = lamps();
+    Dice dice = Dice { .state = 99 };
+    foreach (n in 0..400)
+    {
+        f64 high = Dice::roll(&mut dice) * 0.97;
+        f64 round = Dice::roll(&mut dice) * 2.0 * PI;
+        f64 r = reach(high) * (0.7 + 0.3 * Dice::roll(&mut dice));
+        P3 p = p3(r * cos(round), FOOT + TALL * high, r * sin(round));
+        array<f64, 4> got = nearest(&lamp, p);
+        f64 best = 1.0e9;
+        f64 second = 1.0e9;
+        foreach (i in 0..LAMPS)
+        {
+            P3 to = p3(to_float<f64>(lamp[i * 4]) - p.x, to_float<f64>(lamp[i * 4 + 1]) - p.y, to_float<f64>(lamp[i * 4 + 2]) - p.z);
+            f64 d = dot(to, to);
+            if (d < best)
+            {
+                second = best;
+                best = d;
+            }
+            else if (d < second) { second = d; }
+        }
+        assert(abs(got[1] - 0.011 / (best + 0.006)) < 1.0e-12 && abs(got[3] - 0.011 / (second + 0.006)) < 1.0e-12);
+        assert(got[0] != got[2]);
+    }
+}
+
+unittest "the green is many needles, each short, in the shape of a fir"
+{
+    Vec<f32> v = green(&lamps());
+    usize count = Vec::len(&v) / 16;
+    assert(Vec::len(&v) % 16 == 0 && count > 120000 && count < 400000, "%d needles", count);
+    usize snowy = 0;
+    foreach (i in 0..count)
+    {
+        P3 a = p3(to_float<f64>(v[i * 16]), to_float<f64>(v[i * 16 + 1]), to_float<f64>(v[i * 16 + 2]));
+        P3 b = p3(to_float<f64>(v[i * 16 + 8]), to_float<f64>(v[i * 16 + 9]), to_float<f64>(v[i * 16 + 10]));
+        P3 d = plus(b, times(a, -1.0));
+        f64 long = sqrt(dot(d, d));
+        assert(long > 0.05 && long < 0.09);
+        assert(b.y > 0.2 && b.y < FOOT + TALL + 0.35 && sqrt(b.x * b.x + b.z * b.z) < 2.0, "%f %f %f", b.x, b.y, b.z);
+        f64 w = to_float<f64>(v[i * 16 + 11]);
+        assert((w > 0.0 && w <= 1.0) || (w > 2.0 && w <= 3.0));
+        if (w > 1.5) { snowy += 1; }
+        assert(to_float<f64>(v[i * 16 + 12]) < to_float<f64>(LAMPS));
+    }
+    assert(snowy * 100 > count * 5 && snowy * 100 < count * 20, "%d of %d", snowy, count);
+}
+
+unittest "solid things are whole triangles that face outward, and nothing sinks or floats"
+{
+    Vec<f32> box = Vec::new();
+    block(&mut box, p3(1.0, 0.0, 2.0), 0.3, 0.5, 0.2, 0.7, coat(1.0, 1.0, 1.0));
+    assert(Vec::len(&box) == 36 * 10);
+    Vec<f32> ball = Vec::new();
+    globe(&mut ball, p3(1.0, 0.25, 2.0), 0.4, 8, coat(1.0, 1.0, 1.0));
+    foreach (v in [&box, &ball])
+    {
+        foreach (i in 0..Vec::len(v) / 10)
+        {
+            P3 from = p3(to_float<f64>((*v)[i * 10]) - 1.0, to_float<f64>((*v)[i * 10 + 1]) - 0.25, to_float<f64>((*v)[i * 10 + 2]) - 2.0);
+            P3 n = p3(to_float<f64>((*v)[i * 10 + 3]), to_float<f64>((*v)[i * 10 + 4]), to_float<f64>((*v)[i * 10 + 5]));
+            assert(abs(dot(n, n) - 1.0) < 1.0e-5 && dot(from, n) > 0.0);
+        }
+    }
+    Vec<f32> all = solids();
+    assert(Vec::len(&all) % 30 == 0);
+    foreach (x in &all) { assert(abs(to_float<f64>(*x)) < 41.0); }
+    // The snow is darker beside a parcel than in the open.
+    assert(openness(1.05, 0.75) < 0.4 && openness(5.0, 5.0) > 0.95 && openness(5.0, 5.0) < 1.0);
+}
+
+unittest "the camera walks round the tree and keeps all of it in the picture"
+{
+    foreach (n in 0..400)
+    {
+        f64 t = to_float<f64>(n) * 1.7;
+        foreach (shape in [16.0 / 9.0, 4.0 / 3.0, 1.0, 0.6])
+        {
+            Camera c = Camera::at(t, shape);
+            assert(abs(dot(c.right, c.up)) < 1.0e-9 && abs(dot(c.right, c.ahead)) < 1.0e-9 && abs(dot(c.up, c.up) - 1.0) < 1.0e-9);
+            assert(c.up.y > 0.9);
+            f64 w = 1000.0 * shape;
+            P3 top = Camera::see(&c, p3(0.0, FOOT + TALL + 0.5, 0.0), w, 1000.0);
+            P3 foot = Camera::see(&c, p3(0.0, 0.0, 0.0), w, 1000.0);
+            assert(abs(top.x - w * 0.5) < 1.0e-6 && top.y > 0.0 && foot.y < 1000.0 && foot.y > top.y, "at %f: %f to %f", t, top.y, foot.y);
+            P3 left = Camera::see(&c, plus(p3(0.0, FOOT, 0.0), times(c.right, -1.7)), w, 1000.0);
+            P3 right = Camera::see(&c, plus(p3(0.0, FOOT, 0.0), times(c.right, 1.7)), w, 1000.0);
+            assert(left.x > 0.0 && right.x < w && left.x < right.x && left.z > NEAR && left.z < FAR);
+        }
+    }
+}
+
+unittest "the next way of lighting starts at a whole count of them, and slowness is judged by the average"
+{
+    assert(next_way(0.0) == WAY && next_way(13.9) == WAY && next_way(WAY) == 2.0 * WAY);
+    assert(!too_slow(16666667 * 90, 90) && too_slow(33333333 * 90, 90) && !too_slow(0, 0));
+    foreach (i in 1..QUALITIES)
+    {
+        Quality a = quality(i - 1);
+        Quality b = quality(i);
+        assert(b.size * b.size * max(b.samples, 1) < a.size * a.size * max(a.samples, 1));
+    }
+}
+
+unittest "a key counts once however long it is held"
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    e[1] = 3;
+    e[20] = 32;
+    if (Input::Key(k) = decode(&e)) { assert(k == KEY_SPACE); } else { assert(false); }
+    e[13] = 1;
+    if (Input::Key(k) = decode(&e)) { assert(false); }
+    e[0] = 0;
+    e[1] = 1;
+    if (Input::Leave = decode(&e)) { return; }
+    assert(false);
+}
+
+unittest "every shader begins with its version and ends whole"
+{
+    Vec<String> all = shaders();
+    assert(Vec::len(&all) == 19);
+    foreach (s in &all) { assert(StringView::starts_with(s, "#version 330 core\n") && StringView::ends_with(s, "}\n") && !StringView::contains(s, "#common")); }
+}

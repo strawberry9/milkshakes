@@ -1,0 +1,2674 @@
+// fireworks.cb -- New Year's Eve over a harbour, full screen. Shells
+// climb from five barges and break over the water in front of a lit
+// town, whose clock tower shows the minutes left. In the last ten
+// seconds the numbers themselves are fired into the sky; at midnight
+// everything goes up at once, the new year is written in stars, and a
+// show of some eighty seconds follows, act by act, to a finale. Then
+// night falls again and another show, not the same, begins.
+//
+// It can also keep the real time: `./fireworks midnight` fires a shell
+// now and then until the clock of this computer reaches the new year,
+// and counts down to that.
+//
+// The graphics card does the work, through OpenGL shaders. No star is
+// stored or moved anywhere: a shell is some twenty numbers, and from
+// those, its age and a star's own number the card works out where that
+// star is and where it was, for its trail. The smoke, which drifts and
+// is lit by whatever burns, the town, the water with all of it given
+// back in ripples, and the glow are worked out on the card a pixel at a
+// time. The processor, in CobaltC, writes the programme of the show and
+// hands over the shells that are in the air.
+//
+// If the card cannot keep up, the program notices and makes a smaller
+// picture with fewer stars.
+//
+//     cobc -o fireworks fireworks.cb     (needs SDL2's and OpenGL's
+//                                         libraries, and a card with OpenGL 3.3)
+//     ./fireworks                 full screen; midnight comes after 75 seconds
+//     ./fireworks midnight        full screen, counting to the real new year
+//     ./fireworks window          in a window of 1280 by 720
+//     ./fireworks shot 77 a.ppm   the picture 77 seconds in, 1920 by
+//                                 1080, saved with no window shown
+//     ./fireworks film 60         a minute of it, as pictures for film.sh
+//     ./fireworks check           the card's work checked and timed
+//
+//     click        a shell that breaks where you point
+//     space        five shells at once
+//     n            straight to the last ten seconds
+//     f            full screen or window
+//     p            pause
+//     esc, q       leave
+
+import std;
+
+// The libraries, by the paths Debian and Ubuntu give them. libGL here
+// is the dispatcher (libglvnd) that passes each call to the driver of
+// whichever card is in use.
+extern "/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0";
+extern "/usr/lib/x86_64-linux-gnu/libGL.so.1";
+
+unsafe extern fn isatty(i32 file) : i32;
+unsafe extern fn SDL_Init(u32 flags) : i32;
+unsafe extern fn SDL_Quit();
+unsafe extern fn SDL_GetError() : rawptr<u8>;
+unsafe extern fn SDL_CreateWindow(rawptr<u8> title, i32 x, i32 y, i32 w, i32 h, u32 flags) : rawptr<u8>;
+unsafe extern fn SDL_DestroyWindow(rawptr<u8> window);
+unsafe extern fn SDL_SetWindowFullscreen(rawptr<u8> window, u32 flags) : i32;
+unsafe extern fn SDL_ShowCursor(i32 shown) : i32;
+unsafe extern fn SDL_PollEvent(rawptr<u8> event) : i32;
+unsafe extern fn SDL_GL_SetAttribute(i32 which, i32 value) : i32;
+unsafe extern fn SDL_GL_CreateContext(rawptr<u8> window) : rawptr<u8>;
+unsafe extern fn SDL_GL_DeleteContext(rawptr<u8> context);
+unsafe extern fn SDL_GL_SetSwapInterval(i32 interval) : i32;
+unsafe extern fn SDL_GL_SwapWindow(rawptr<u8> window);
+unsafe extern fn SDL_GetWindowSize(rawptr<u8> window, rawptr<i32> w, rawptr<i32> h);
+unsafe extern fn SDL_GL_GetDrawableSize(rawptr<u8> window, rawptr<i32> w, rawptr<i32> h);
+
+// From C's own library, for the real midnight: a moment as a date here, and back.
+unsafe extern fn localtime_r(rawptr<i64> moment, rawptr<u8> out) : rawptr<u8>;
+unsafe extern fn mktime(rawptr<u8> date) : i64;
+
+// OpenGL. Names of things on the card (shaders, buffers, textures) are
+// small numbers the card gives out.
+unsafe extern fn glGetError() : u32;
+unsafe extern fn glGetString(u32 which) : rawptr<u8>;
+unsafe extern fn glCreateShader(u32 kind) : u32;
+unsafe extern fn glShaderSource(u32 shader, i32 count, rawptr<rawptr<u8>> texts, rawptr<i32> lengths);
+unsafe extern fn glCompileShader(u32 shader);
+unsafe extern fn glGetShaderiv(u32 shader, u32 which, rawptr<i32> out);
+unsafe extern fn glGetShaderInfoLog(u32 shader, i32 room, rawptr<i32> length, rawptr<u8> out);
+unsafe extern fn glCreateProgram() : u32;
+unsafe extern fn glAttachShader(u32 program, u32 shader);
+unsafe extern fn glLinkProgram(u32 program);
+unsafe extern fn glGetProgramiv(u32 program, u32 which, rawptr<i32> out);
+unsafe extern fn glGetProgramInfoLog(u32 program, i32 room, rawptr<i32> length, rawptr<u8> out);
+unsafe extern fn glUseProgram(u32 program);
+unsafe extern fn glGetUniformLocation(u32 program, rawptr<u8> name) : i32;
+unsafe extern fn glUniform1i(i32 at, i32 x);
+unsafe extern fn glUniform4fv(i32 at, i32 count, rawptr<f32> numbers);
+unsafe extern fn glUniform4f(i32 at, f32 x, f32 y, f32 z, f32 w);
+unsafe extern fn glGenVertexArrays(i32 n, rawptr<u32> out);
+unsafe extern fn glBindVertexArray(u32 list);
+unsafe extern fn glDrawArrays(u32 mode, i32 first, i32 count);
+unsafe extern fn glEnable(u32 what);
+unsafe extern fn glDisable(u32 what);
+unsafe extern fn glBlendFunc(u32 source, u32 target);
+unsafe extern fn glGenTextures(i32 n, rawptr<u32> out);
+unsafe extern fn glDeleteTextures(i32 n, rawptr<u32> names);
+unsafe extern fn glBindTexture(u32 target, u32 texture);
+unsafe extern fn glActiveTexture(u32 unit);
+unsafe extern fn glTexImage2D(u32 target, i32 level, i32 inner, i32 w, i32 h, i32 border, u32 format, u32 kind, rawptr<u8> data);
+unsafe extern fn glTexParameteri(u32 target, u32 which, i32 value);
+unsafe extern fn glGenFramebuffers(i32 n, rawptr<u32> out);
+unsafe extern fn glDeleteFramebuffers(i32 n, rawptr<u32> names);
+unsafe extern fn glBindFramebuffer(u32 target, u32 framebuffer);
+unsafe extern fn glFramebufferTexture2D(u32 target, u32 attachment, u32 kind, u32 texture, i32 level);
+unsafe extern fn glCheckFramebufferStatus(u32 target) : u32;
+unsafe extern fn glViewport(i32 x, i32 y, i32 w, i32 h);
+unsafe extern fn glClear(u32 mask);
+unsafe extern fn glReadPixels(i32 x, i32 y, i32 w, i32 h, u32 format, u32 kind, rawptr<u8> out);
+unsafe extern fn glFenceSync(u32 condition, u32 flags) : rawptr<u8>;
+unsafe extern fn glClientWaitSync(rawptr<u8> fence, u32 flags, u64 nanoseconds) : u32;
+unsafe extern fn glDeleteSync(rawptr<u8> fence);
+
+const u32 SDL_INIT_VIDEO = 0x20;
+const i32 SDL_WINDOWPOS_CENTERED = 0x2FFF0000;
+const u32 SDL_WINDOW_OPENGL = 2;
+const u32 SDL_WINDOW_HIDDEN = 8;
+const u32 SDL_WINDOW_FULLSCREEN_DESKTOP = 0x1001;
+const i32 SDL_GL_DOUBLEBUFFER = 5;
+const i32 SDL_GL_CONTEXT_MAJOR_VERSION = 17;
+const i32 SDL_GL_CONTEXT_MINOR_VERSION = 18;
+const i32 SDL_GL_CONTEXT_PROFILE_MASK = 21;
+const i32 SDL_GL_CONTEXT_PROFILE_CORE = 1;
+const u32 SDL_QUIT = 0x100;
+const u32 SDL_KEYDOWN = 0x300;
+const u32 SDL_MOUSEMOTION = 0x400;
+const u32 SDL_MOUSEBUTTONDOWN = 0x401;
+const usize EVENT_BYTES = 64;       // SDL_Event is 56
+
+const i32 KEY_ESC = 27;
+const i32 KEY_SPACE = 32;
+const i32 KEY_F = 102;
+const i32 KEY_N = 110;
+const i32 KEY_P = 112;
+const i32 KEY_Q = 113;
+
+const u32 GL_POINTS = 0;
+const u32 GL_LINES = 1;
+const u32 GL_TRIANGLES = 4;
+const u32 GL_ONE = 1;
+const u32 GL_SRC_ALPHA = 0x0302;
+const u32 GL_LINE_SMOOTH = 0x0B20;
+const u32 GL_DEPTH_TEST = 0x0B71;
+const u32 GL_BLEND = 0x0BE2;
+const u32 GL_TEXTURE_2D = 0x0DE1;
+const u32 GL_UNSIGNED_BYTE = 0x1401;
+const u32 GL_FLOAT = 0x1406;
+const u32 GL_RGBA = 0x1908;
+const u32 GL_RENDERER = 0x1F01;
+const u32 GL_VERSION = 0x1F02;
+const u32 GL_NEAREST = 0x2600;
+const u32 GL_LINEAR = 0x2601;
+const u32 GL_TEXTURE_MAG_FILTER = 0x2800;
+const u32 GL_TEXTURE_MIN_FILTER = 0x2801;
+const u32 GL_TEXTURE_WRAP_S = 0x2802;
+const u32 GL_TEXTURE_WRAP_T = 0x2803;
+const u32 GL_DEPTH_BUFFER_BIT = 0x100;
+const u32 GL_COLOR_BUFFER_BIT = 0x4000;
+const u32 GL_RGBA8 = 0x8058;
+const u32 GL_SAMPLE_ALPHA_TO_COVERAGE = 0x809E;
+const u32 GL_CLAMP_TO_EDGE = 0x812F;
+const u32 GL_DEPTH_COMPONENT24 = 0x81A6;
+const u32 GL_TEXTURE0 = 0x84C0;
+const u32 GL_PROGRAM_POINT_SIZE = 0x8642;
+const u32 GL_RGBA32F = 0x8814;
+const u32 GL_RGBA16F = 0x881A;
+const u32 GL_ARRAY_BUFFER = 0x8892;
+const u32 GL_STATIC_DRAW = 0x88E4;
+const u32 GL_FRAGMENT_SHADER = 0x8B30;
+const u32 GL_VERTEX_SHADER = 0x8B31;
+const u32 GL_COMPILE_STATUS = 0x8B81;
+const u32 GL_LINK_STATUS = 0x8B82;
+const u32 GL_READ_FRAMEBUFFER = 0x8CA8;
+const u32 GL_DRAW_FRAMEBUFFER = 0x8CA9;
+const u32 GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
+const u32 GL_COLOR_ATTACHMENT0 = 0x8CE0;
+const u32 GL_DEPTH_ATTACHMENT = 0x8D00;
+const u32 GL_FRAMEBUFFER = 0x8D40;
+const u32 GL_RENDERBUFFER = 0x8D41;
+const u32 GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+const u32 GL_TIMEOUT_EXPIRED = 0x911B;
+const u32 GL_SYNC_FLUSH_COMMANDS_BIT = 1;
+
+const f64 PI = 3.141592653589793;
+const f64 BEFORE = 75.0;                // seconds of show before midnight, and after it
+const f64 AFTER = 104.0;
+const f64 AWAY = 380.0;                 // how far off the shells break
+const usize SPOTS = 1024;               // places in a sign
+const usize LIGHTS = 12;                // shells that light the smoke at one time
+const usize PUFFS = 20;                 // and clouds of smoke
+const f64 PUFF_LASTS = 26.0;
+
+// --------------------------------------------------------------- the show
+//
+// Time is counted from midnight: seconds before it are negative.
+
+struct P3
+{
+    f64 x;
+    f64 y;
+    f64 z;
+}
+
+fn p3(f64 x, f64 y, f64 z) : P3
+{
+    P3 { .x = x, .y = y, .z = z }
+}
+
+fn plus(P3 a, P3 b) : P3
+{
+    p3(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+fn times(P3 a, f64 k) : P3
+{
+    p3(a.x * k, a.y * k, a.z * k)
+}
+
+fn dot(P3 a, P3 b) : f64
+{
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn cross(P3 a, P3 b) : P3
+{
+    p3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+fn unit(P3 a) : P3
+{
+    times(a, 1.0 / sqrt(max(dot(a, a), 1.0e-18)))
+}
+
+// Numbers that look random and are the same for the same start.
+struct Dice
+{
+    u64 state;
+}
+
+fn Dice::roll(ref<Dice, exclusive> d) : f64
+{
+    d.state = d.state ^ (d.state << 13);
+    d.state = d.state ^ (d.state >> 7);
+    d.state = d.state ^ (d.state << 17);
+    to_float<f64>(d.state >> 11) / 9007199254740992.0
+}
+
+fn Dice::between(ref<Dice, exclusive> d, f64 a, f64 b) : f64
+{
+    a + (b - a) * Dice::roll(d)
+}
+
+fn Dice::upto(ref<Dice, exclusive> d, usize n) : usize
+{
+    min(to_int<usize>(Dice::roll(d) * to_float<f64>(n)), n - 1)
+}
+
+// Kinds of shell, as spark_vertex knows them.
+const i32 BALL = 0;
+const i32 SATURN = 1;
+const i32 PALM = 2;
+const i32 CROSSETTE = 3;
+const i32 CRACKLE = 4;
+const i32 SIGN = 5;
+const i32 RISING = 6;
+const i32 MINE = 7;
+const i32 STROBE = 8;
+const i32 PISTIL = 9;
+
+struct Shell
+{
+    f64 at;             // when it bursts
+    f64 rise;           // seconds it takes to climb there (0: it does not)
+    P3 from;            // the barge
+    P3 place;           // where it bursts
+    i32 kind;
+    f64 size;           // how far its stars fly
+    f64 life;           // seconds they burn
+    f64 seed;           // a number of its own; for a sign, which one
+    P3 tint;
+    P3 turned;
+    i32 stars;
+    i32 pieces;         // in the trail of each
+    f64 step;           // seconds to a piece
+    f64 drag;
+    f64 fall;
+    f64 wind;
+    f64 power;          // how brightly it lights what is about it
+}
+
+// When nothing of it can be seen any more.
+fn Shell::ends(ref<Shell, shared> s) : f64
+{
+    s.at + s.life * 1.1 + to_float<f64>(s.pieces) * s.step
+}
+
+// The colours that salts give: strontium red, sodium amber, barium
+// green, copper blue, and what they make between them.
+fn paint(usize i) : P3
+{
+    array<P3, 9> all = [p3(1.0, 0.07, 0.05), p3(1.0, 0.50, 0.08), p3(0.10, 0.95, 0.20), p3(0.12, 0.28, 1.0), p3(0.72, 0.16, 1.0),
+                        p3(1.0, 0.16, 0.52), p3(0.08, 0.82, 0.90), p3(0.85, 0.90, 1.0), p3(1.0, 0.74, 0.22)];
+    all[i % 9]
+}
+
+fn gold() : P3
+{
+    p3(1.0, 0.56, 0.16)
+}
+
+// The barge nearest to `x`.
+fn barge(f64 x) : f64
+{
+    clamp(floor(x / 100.0 + 0.5), -2.0, 2.0) * 100.0
+}
+
+// A shell of one of the kinds, with the ways that belong to it.
+fn shell(ref<Dice, exclusive> dice, i32 kind, f64 at, f64 x, f64 y, f64 size) : Shell
+{
+    usize a = Dice::upto(dice, 9);
+    usize b = (a + 1 + Dice::upto(dice, 8)) % 9;
+    Shell s = Shell { .at = at, .rise = 1.5 + y / 380.0, .from = p3(barge(x), 3.0, 0.0 - AWAY), .place = p3(x, y, 0.0 - AWAY + Dice::between(dice, -25.0, 25.0)),
+                      .kind = kind, .size = size, .life = Dice::between(dice, 2.4, 3.0), .seed = Dice::between(dice, 0.0, 60.0), .tint = paint(a),
+                      .turned = paint(b), .stars = 260, .pieces = 16, .step = 0.035, .drag = 1.7, .fall = 9.0, .wind = 2.0, .power = 1.0 };
+    if (kind == SATURN)
+    {
+        s.stars = 210;
+        s.pieces = 8;
+    }
+    else if (kind == PALM)
+    {
+        s.stars = 169;
+        s.pieces = 26;
+        s.step = 0.045;
+        s.tint = gold();
+        s.turned = if (Dice::roll(dice) < 0.5) { gold() } else { paint(b) };
+        s.drag = 1.1;
+        s.fall = 13.0;
+        s.life = 3.2;
+    }
+    else if (kind == CROSSETTE)
+    {
+        s.stars = 224;
+        s.pieces = 12;
+        s.life = 2.8;
+    }
+    else if (kind == CRACKLE)
+    {
+        s.stars = 480;
+        s.pieces = 9;
+        s.tint = gold();
+        s.turned = gold();
+        s.life = 3.0;
+    }
+    else if (kind == STROBE)
+    {
+        s.stars = 300;
+        s.pieces = 4;
+        s.turned = p3(0.9, 0.95, 1.0);
+        s.life = 4.2;
+        s.fall = 6.0;
+    }
+    else if (kind == PISTIL) { s.stars = 330; }
+    s
+}
+
+// Long gold trails that hang and sink: the slowest and largest.
+fn willow(ref<Dice, exclusive> dice, f64 at, f64 x, f64 y, f64 size) : Shell
+{
+    Shell s = shell(dice, BALL, at, x, y, size);
+    s.tint = gold();
+    s.turned = p3(1.0, 0.45, 0.10);
+    s.stars = 190;
+    s.pieces = 34;
+    s.step = 0.055;
+    s.drag = 1.0;
+    s.fall = 12.0;
+    s.life = 4.6;
+    s
+}
+
+// Stars thrown up from a barge, leaning by `lean`.
+fn mine(ref<Dice, exclusive> dice, f64 at, f64 x, f64 lean, f64 size, P3 a, P3 b) : Shell
+{
+    Shell s = shell(dice, MINE, at, x, 3.0, size);
+    s.rise = 0.0;
+    s.place = s.from;
+    s.tint = a;
+    s.turned = b;
+    s.stars = 70;
+    s.pieces = 12;
+    s.life = 1.7;
+    s.drag = 1.5;
+    s.fall = 14.0;
+    s.wind = lean;
+    s.power = 0.35;
+    s
+}
+
+// The signs, by their row in the table of them.
+const usize HEART = 10;
+const usize GREETING = 11;
+const usize BIG_STAR = 12;
+const usize SIGNS = 13;
+
+fn sign(f64 at, usize which, f64 x, f64 y, f64 size, f64 life, P3 colour, i32 stars) : Shell
+{
+    Shell { .at = at, .rise = 0.0, .from = p3(barge(x), 3.0, 0.0 - AWAY), .place = p3(x, y, 0.0 - AWAY), .kind = SIGN, .size = size, .life = life,
+            .seed = to_float<f64>(which), .tint = colour, .turned = colour, .stars = stars, .pieces = 3, .step = 0.03, .drag = 5.0, .fall = 0.0,
+            .wind = 0.0, .power = 0.5 }
+}
+
+// One of the round kinds, whichever comes.
+fn any(ref<Dice, exclusive> dice, f64 at, f64 x, f64 y, f64 size) : Shell
+{
+    array<i32, 9> kinds = [BALL, BALL, PISTIL, PISTIL, SATURN, PALM, CROSSETTE, CRACKLE, STROBE];
+    usize k = Dice::upto(dice, 9);
+    shell(dice, kinds[k], at, x, y, size)
+}
+
+// Between shows: a shell every few seconds.
+fn quiet(ref<Dice, exclusive> dice, f64 from, f64 to) : Vec<Shell>
+{
+    Vec<Shell> out = Vec::new();
+    f64 t = from + 3.0;
+    while (t < to)
+    {
+        Vec::push(&mut out, any(dice, t, Dice::between(dice, -190.0, 190.0), Dice::between(dice, 130.0, 215.0), Dice::between(dice, 48.0, 72.0)));
+        t += Dice::between(dice, 2.5, 6.0);
+    }
+    out
+}
+
+// The whole show, from 75 seconds before midnight, for the year `year`.
+fn programme(ref<Dice, exclusive> dice, u32 year) : Vec<Shell>
+{
+    Vec<Shell> out = Vec::new();
+
+    // The opening: singly, then in pairs, then quicker.
+    f64 t = -71.5;
+    usize n = 0;
+    while (t < -13.5)
+    {
+        f64 hurry = (t + 71.5) / 58.0;
+        f64 x = Dice::between(dice, 40.0, 200.0);
+        f64 y = Dice::between(dice, 125.0, 215.0);
+        f64 size = Dice::between(dice, 46.0, 66.0) + 10.0 * hurry;
+        if (n % 4 == 3)
+        {
+            // A pair, one the mirror of the other.
+            Shell s = any(dice, t, x, y, size);
+            Shell other = s;
+            other.place.x = 0.0 - x;
+            other.from.x = 0.0 - s.from.x;
+            Vec::push(&mut out, s);
+            Vec::push(&mut out, other);
+        }
+        else if (n % 9 == 5) { Vec::push(&mut out, willow(dice, t, Dice::between(dice, -80.0, 80.0), 215.0, 92.0)); }
+        else { Vec::push(&mut out, any(dice, t, if (n % 2 == 0) { x } else { 0.0 - x }, y, size)); }
+        if (n % 5 == 4)
+        {
+            P3 a = paint(Dice::upto(dice, 9));
+            foreach (b in 0..5) { Vec::push(&mut out, mine(dice, t + 0.3, (to_float<f64>(b) - 2.0) * 100.0, 0.0, 70.0, a, gold())); }
+        }
+        t += Dice::between(dice, 1.9, 2.6) - 1.1 * hurry;
+        n += 1;
+    }
+
+    // Ten to one, a number a second.
+    foreach (k in 1..11: usize)
+    {
+        f64 at = 0.0 - to_float<f64>(k);
+        P3 colour = if (k > 3) { p3(0.95, 0.88, 0.70) } else { p3(1.0, 0.30, 0.12) };
+        if (k == 10)
+        {
+            Vec::push(&mut out, sign(at, 1, -36.0, 185.0, 58.0, 1.05, colour, 260));
+            Vec::push(&mut out, sign(at, 0, 36.0, 185.0, 58.0, 1.05, colour, 400));
+        }
+        else { Vec::push(&mut out, sign(at, k, 0.0, 185.0, 62.0, 1.05, colour, 420)); }
+        f64 side = to_float<f64>(k % 3) * 100.0;
+        P3 a = paint(k);
+        Vec::push(&mut out, mine(dice, at, side, 0.0, 55.0 + 5.0 * to_float<f64>(10 - k), a, a));
+        if (side > 0.0) { Vec::push(&mut out, mine(dice, at, 0.0 - side, 0.0, 55.0 + 5.0 * to_float<f64>(10 - k), a, a)); }
+    }
+
+    // Midnight: everything.
+    foreach (k in 0..5)
+    {
+        f64 x = (to_float<f64>(k) - 2.0) * 100.0;
+        Vec::push(&mut out, mine(dice, 0.0, x, 0.0, 130.0, gold(), paint(7)));
+        Vec::push(&mut out, mine(dice, 0.7, x, -4.0, 105.0, paint(0), gold()));
+        Vec::push(&mut out, mine(dice, 1.0, x, 4.0, 105.0, paint(3), gold()));
+    }
+    foreach (k in 0..24)
+    {
+        f64 x = -230.0 + 20.0 * to_float<f64>(k) + Dice::between(dice, -12.0, 12.0);
+        Vec::push(&mut out, any(dice, 0.05 + 0.075 * to_float<f64>(k * 7 % 24), x, Dice::between(dice, 105.0, 250.0), Dice::between(dice, 55.0, 88.0)));
+    }
+
+    // The year, a figure at a time, over low mines.
+    u32 rest = year;
+    foreach (k in 0..4: usize)
+    {
+        f64 x = 141.0 - 94.0 * to_float<f64>(k);
+        Vec::push(&mut out, sign(4.4 + 0.12 * to_float<f64>(3 - k), narrow<usize>(rest % 10), x, 185.0, 57.0, 6.0, p3(1.0, 0.70, 0.25), 460));
+        rest = rest / 10;
+    }
+    foreach (k in 0..9) { Vec::push(&mut out, mine(dice, 5.4 + 0.45 * to_float<f64>(k), (to_float<f64>(k * 2 % 5) - 2.0) * 100.0, 0.0, 60.0, paint(narrow<usize>(k)), paint(7))); }
+    Vec::push(&mut out, sign(11.2, GREETING, 0.0, 200.0, 235.0, 6.0, p3(0.75, 0.88, 1.0), 1024));
+    foreach (k in 0..8)
+    {
+        f64 x = if (k % 2 == 0) { 60.0 } else { -60.0 };
+        Vec::push(&mut out, any(dice, 12.0 + 0.6 * to_float<f64>(k), x * (1.0 + to_float<f64>(k % 3)), 92.0, 34.0));
+    }
+
+    // First act: mirrored pairs.
+    foreach (k in 0..13)
+    {
+        f64 at = 18.4 + 0.95 * to_float<f64>(k);
+        f64 x = array_at(k);
+        i32 kind = [PALM, PISTIL, BALL, SATURN][narrow<usize>(k % 4)];
+        Shell s = shell(dice, kind, at, x, 140.0 + 13.0 * to_float<f64>(k * 5 % 8), 66.0);
+        Shell other = s;
+        other.place.x = 0.0 - x;
+        other.from.x = 0.0 - s.from.x;
+        Vec::push(&mut out, s);
+        Vec::push(&mut out, other);
+    }
+
+    // Second: signs and crossettes.
+    foreach (k in 0..6)
+    {
+        f64 at = 31.6 + 2.0 * to_float<f64>(k);
+        f64 x = (to_float<f64>(k * 2 % 5) - 2.0) * 75.0;
+        usize which = if (k % 3 == 2) { BIG_STAR } else { HEART };
+        Vec::push(&mut out, sign(at, which, x, 190.0, 58.0, 2.9, if (which == HEART) { p3(1.0, 0.10, 0.28) } else { p3(1.0, 0.78, 0.25) }, 260));
+        Vec::push(&mut out, shell(dice, CROSSETTE, at + 0.7, 0.0 - x - 40.0, 160.0, 74.0));
+        Vec::push(&mut out, shell(dice, SATURN, at + 1.3, x * 0.5 + 120.0, 205.0, 60.0));
+    }
+
+    // Third: fans that sweep along the barges, under strobes and crackle.
+    foreach (k in 0..44)
+    {
+        i32 there = narrow<i32>(k % 8);
+        f64 x = to_float<f64>(if (there < 4) { there - 2 } else { 6 - there }) * 100.0;
+        P3 a = paint(narrow<usize>(k / 8));
+        Vec::push(&mut out, mine(dice, 44.4 + 0.24 * to_float<f64>(k), x, if (there < 4) { 5.0 } else { -5.0 }, 95.0, a, gold()));
+        if (k % 4 == 0)
+        {
+            i32 kind = if (k % 8 == 0) { STROBE } else { CRACKLE };
+            Vec::push(&mut out, shell(dice, kind, 45.0 + 0.24 * to_float<f64>(k), Dice::between(dice, -190.0, 190.0), Dice::between(dice, 185.0, 240.0), 70.0));
+        }
+    }
+
+    // Fourth: gold, slowly.
+    foreach (k in 0..7)
+    {
+        f64 x = (to_float<f64>(k * 3 % 7) - 3.0) * 62.0;
+        Vec::push(&mut out, willow(dice, 57.0 + 1.35 * to_float<f64>(k), x, 205.0 + 6.0 * to_float<f64>(k % 4), 98.0));
+    }
+
+    // The finale: quicker and quicker, and then a curtain of gold.
+    t = 68.5;
+    n = 0;
+    while (t < 84.0)
+    {
+        f64 hurry = (t - 68.5) / 15.5;
+        Vec::push(&mut out, any(dice, t, Dice::between(dice, -225.0, 225.0), Dice::between(dice, 105.0, 245.0), Dice::between(dice, 52.0, 74.0 + 16.0 * hurry)));
+        if (n % 3 == 0)
+        {
+            P3 a = paint(Dice::upto(dice, 9));
+            Vec::push(&mut out, mine(dice, t, to_float<f64>(n / 3 % 5) * 100.0 - 200.0, 0.0, 110.0, a, gold()));
+        }
+        t += 0.42 - 0.27 * hurry;
+        n += 1;
+    }
+    foreach (k in 0..9)
+    {
+        f64 x = (to_float<f64>(k) - 4.0) * 52.0;
+        Vec::push(&mut out, willow(dice, 85.4 + 0.05 * to_float<f64>(k * 4 % 9), x, 225.0 - 6.0 * abs((to_float<f64>(k) - 4.0)), 118.0));
+        Vec::push(&mut out, mine(dice, 85.4, x, 0.0, 120.0, gold(), paint(7)));
+    }
+    Vec::push(&mut out, shell(dice, CRACKLE, 87.2, 0.0, 200.0, 110.0));
+    out
+}
+
+// How far to the side the pairs of the first act break.
+fn array_at(usize k) : f64
+{
+    [55.0, 125.0, 190.0, 90.0, 160.0][k % 5]
+}
+
+// What is in the air, and what is still to be fired.
+struct Sky
+{
+    Vec<Shell> shells;
+    f64 filled;         // the programme is written up to this time
+    bool real;          // midnight is the real one, and comes once
+    u32 year;           // the year that begins
+    Dice dice;
+}
+
+fn Sky::new(u64 seed, u32 year, bool real, f64 from) : Sky
+{
+    Sky { .shells = Vec::new(), .filled = from, .real = real, .year = year, .dice = Dice { .state = seed * 2654435761 + 88172645463325252 } }
+}
+
+// Moves on to time `t`: writes more of the programme when it is needed
+// and forgets shells long gone. Gives the time back, which starts again
+// from the beginning when the show is over.
+fn Sky::step(ref<Sky, exclusive> s, f64 t) : f64
+{
+    f64 now = t;
+    if (!s.real && now >= AFTER)
+    {
+        now -= BEFORE + AFTER;
+        Vec::clear(&mut s.shells);
+        s.filled = 0.0 - BEFORE;
+    }
+    while (s.filled < now + 5.0)
+    {
+        f64 from = s.filled;
+        if (!s.real && from >= AFTER) { break; }
+        if (from >= 0.0 - BEFORE && from < 0.0)
+        {
+            Vec<Shell> more = programme(&mut s.dice, s.year);
+            Vec::extend_from(&mut s.shells, &more);
+            s.filled = AFTER;
+        }
+        else
+        {
+            f64 to = if (from < 0.0) { min(from + 60.0, 0.0 - BEFORE) } else { from + 60.0 };
+            Vec<Shell> more = quiet(&mut s.dice, from, to);
+            Vec::extend_from(&mut s.shells, &more);
+            s.filled = to;
+        }
+    }
+    usize i = 0;
+    while (i < Vec::len(&s.shells))
+    {
+        if (now > max(Shell::ends(&s.shells[i]), s.shells[i].at + PUFF_LASTS)) { Vec::swap_remove(&mut s.shells, i); } else { i += 1; }
+    }
+    now
+}
+
+struct Light
+{
+    f64 all;
+    f64 flash;      // how much of it is the flash
+}
+
+// How much a shell lights what is about it, `age` seconds after it
+// burst, and how much of that is the flash.
+fn shine(ref<Shell, shared> s, f64 age) : Light
+{
+    if (age < 0.0 || age > s.life) { return Light { .all = 0.0, .flash = 0.0 }; }
+    f64 flash = if (s.kind == SIGN) { 0.0 } else { exp(age * -8.0) };
+    f64 left = 1.0 - age / s.life;
+    Light { .all = s.power * (2.2 * flash + 0.9 * left * min(age * 6.0, 1.0)), .flash = s.power * flash }
+}
+
+// How much smoke it leaves.
+fn smoke(ref<Shell, shared> s, f64 age) : f64
+{
+    if (age < 0.0 || age > PUFF_LASTS || s.kind == SIGN) { return 0.0; }
+    f64 left = 1.0 - age / PUFF_LASTS;
+    s.power * 0.75 * min(age * 0.8, 1.0) * left * left
+}
+
+// ------------------------------------------------------------- the signs
+//
+// Each is drawn with a pen: strokes of straight lines through points
+// of a sheet 4 wide and 6 high, two digits to a point, a space between
+// strokes.
+
+fn letter(u8 c) : str
+{
+    match (c)
+    {
+        b'0' : "103041453616050110",
+        b'1' : "153620 1030",
+        b'2' : "0516364543004000",
+        b'3' : "05163645443313 3342413010 1001",
+        b'4' : "303602 0242",
+        b'5' : "46060413334241301001",
+        b'6' : "3616050110304142331302",
+        b'7' : "06464520",
+        b'8' : "13040516364544331302011030414233",
+        b'9' : "4233130405163645413010",
+        b'A' : "00041636454440 0343",
+        b'E' : "40000646 0333",
+        b'H' : "0006 4046 0343",
+        b'N' : "00064046",
+        b'P' : "0006364544330300",
+        b'R' : "00063645443303 2340",
+        b'W' : "0600234046",
+        b'Y' : "062346 2320",
+        _    : "",
+    }
+}
+
+fn digit(u8 c) : f64
+{
+    to_float<f64>(c) - 48.0
+}
+
+// The pen's lines for one letter, each two ends, moved by `x`.
+fn strokes(ref<Vec<array<f64, 4>>, exclusive> out, u8 c, f64 x)
+{
+    str text = letter(c);
+    slice<u8, shared> b = StringView::as_bytes(text);
+    usize i = 0;
+    while (i + 3 < slice_len(b))
+    {
+        if (b[i] == b' ') { i += 1; }
+        else if (b[i + 2] == b' ') { i += 3; }
+        else
+        {
+            Vec::push(out, [x + digit(b[i]), digit(b[i + 1]), x + digit(b[i + 2]), digit(b[i + 3])]);
+            i += 2;
+        }
+    }
+}
+
+// SPOTS places spread evenly along lines, put about the middle so that
+// they are `wide` across to each side (or, for `wide` 0, 1 up and down).
+fn spread(slice<array<f64, 4>, shared> lines, f64 wide) : Vec<f64>
+{
+    f64 whole = 0.0;
+    array<f64, 4> box = [1.0e9, 1.0e9, -1.0e9, -1.0e9];
+    foreach (l in lines)
+    {
+        whole += sqrt((l[2] - l[0]) * (l[2] - l[0]) + (l[3] - l[1]) * (l[3] - l[1]));
+        box = [min(box[0], min(l[0], l[2])), min(box[1], min(l[1], l[3])), max(box[2], max(l[0], l[2])), max(box[3], max(l[1], l[3]))];
+    }
+    f64 scale = if (wide > 0.0) { 2.0 * wide / (box[2] - box[0]) } else { 2.0 / (box[3] - box[1]) };
+    Vec<f64> out = Vec::new();
+    f64 gone = 0.0;
+    usize at = 0;
+    foreach (k in 0..SPOTS)
+    {
+        f64 want = whole * (to_float<f64>(k) + 0.5) / to_float<f64>(SPOTS);
+        f64 long = 0.0;
+        while (true)
+        {
+            array<f64, 4> l = lines[at];
+            long = sqrt((l[2] - l[0]) * (l[2] - l[0]) + (l[3] - l[1]) * (l[3] - l[1]));
+            if (gone + long >= want || at + 1 == slice_len(lines)) { break; }
+            gone += long;
+            at += 1;
+        }
+        f64 u = clamp((want - gone) / long, 0.0, 1.0);
+        array<f64, 4> l = lines[at];
+        Vec::push(&mut out, (l[0] + (l[2] - l[0]) * u - 0.5 * (box[0] + box[2])) * scale);
+        Vec::push(&mut out, (l[1] + (l[3] - l[1]) * u - 0.5 * (box[1] + box[3])) * scale);
+    }
+    out
+}
+
+fn sign_lines(usize which) : Vec<array<f64, 4>>
+{
+    Vec<array<f64, 4>> lines = Vec::new();
+    if (which < 10) { strokes(&mut lines, narrow<u8>(48 + which), 0.0); }
+    else if (which == GREETING)
+    {
+        f64 x = 0.0;
+        foreach (c in StringView::as_bytes("HAPPY NEW YEAR"))
+        {
+            strokes(&mut lines, *c, x);
+            x += if (*c == b' ') { 3.0 } else { 5.6 };
+        }
+    }
+    else
+    {
+        // A heart, by the usual curve, or a five-pointed star.
+        usize n = if (which == HEART) { 60 } else { 10 };
+        Vec<f64> p = Vec::new();
+        foreach (k in 0..n + 1)
+        {
+            f64 a = 2.0 * PI * to_float<f64>(k % n) / to_float<f64>(n);
+            if (which == HEART)
+            {
+                Vec::push(&mut p, 16.0 * sin(a) * sin(a) * sin(a));
+                Vec::push(&mut p, 13.0 * cos(a) - 5.0 * cos(2.0 * a) - 2.0 * cos(3.0 * a) - cos(4.0 * a));
+            }
+            else
+            {
+                f64 r = if (k % 2 == 0) { 1.0 } else { 0.42 };
+                Vec::push(&mut p, r * sin(a));
+                Vec::push(&mut p, r * cos(a));
+            }
+        }
+        foreach (k in 0..n) { Vec::push(&mut lines, [p[k * 2], p[k * 2 + 1], p[k * 2 + 2], p[k * 2 + 3]]); }
+    }
+    lines
+}
+
+// All the signs, a row of SPOTS places to each, four numbers to a place.
+fn signs() : Vec<f32>
+{
+    Vec<f32> out = Vec::new();
+    foreach (which in 0..SIGNS)
+    {
+        Vec<f64> p = spread(&sign_lines(which), if (which == GREETING) { 1.0 } else { 0.0 });
+        foreach (k in 0..SPOTS)
+        {
+            Vec::push(&mut out, to_float<f32>(p[k * 2]));
+            Vec::push(&mut out, to_float<f32>(p[k * 2 + 1]));
+            Vec::push(&mut out, 0.0);
+            Vec::push(&mut out, 0.0);
+        }
+    }
+    out
+}
+
+// -------------------------------------------------------------- the clock
+
+struct Hands
+{
+    f64 hour;
+    f64 minute;
+}
+
+// The angles of a clock's hands, hour and minute, `t` seconds after
+// midnight, from twelve and the way they turn.
+fn hands(f64 t) : Hands
+{
+    f64 hours = t / 43200.0;
+    f64 minutes = t / 3600.0;
+    Hands { .hour = (hours - floor(hours)) * 2.0 * PI, .minute = (minutes - floor(minutes)) * 2.0 * PI }
+}
+
+struct NewYear
+{
+    i64 begins;         // in seconds since 1970
+    u32 year;
+}
+
+// The new year that comes next by this computer's clock and zone: when
+// it begins, in seconds since 1970, and which it is.
+fn next_new_year(i64 now) : NewYear
+{
+    // C's `struct tm`: 56 bytes, of which month, day and year are the
+    // fifth, fourth and sixth numbers, of four bytes each.
+    array<i32, 14> date = [0; 14];
+    array<i64, 1> moment = [now];
+    i32 year = 0;
+    i64 begins = 0;
+    unsafe
+    {
+        localtime_r(rawptr_of(&moment[0]), reinterpret_ptr<u8>(rawptr_of(&mut date[0])));
+        year = date[5] + 1;
+        date = [0; 14];
+        date[3] = 1;            // the first of month 0
+        date[5] = year;
+        date[8] = -1;           // summer time or not: C is to find out
+        begins = mktime(reinterpret_ptr<u8>(rawptr_of(&mut date[0])));
+    }
+    NewYear { .begins = begins, .year = narrow<u32>(year + 1900) }
+}
+
+// -------------------------------------------------------------- the camera
+
+struct Camera
+{
+    P3 eye;
+    P3 right;
+    P3 up;
+    P3 ahead;
+    f64 across;         // how much the lens enlarges
+    f64 down;
+    f64 shift;          // how far up the picture is moved, in halves of it
+}
+
+// Where the camera is at time `t`, for a picture `shape` times as wide
+// as high: on the near shore, drifting a little from side to side. It
+// looks level and its lens is shifted up, as for photographs of
+// buildings, so that towers stand straight. A narrow picture takes in
+// more above and below, to keep the width.
+fn Camera::at(f64 t, f64 shape) : Camera
+{
+    P3 eye = p3(26.0 * sin(t * 0.050), 15.0 + 3.0 * sin(t * 0.071), 0.0);
+    P3 ahead = unit(plus(p3(8.0 * sin(t * 0.037), 0.0, 0.0 - AWAY), times(p3(eye.x, 0.0, 0.0), -0.93)));
+    P3 right = unit(cross(ahead, p3(0.0, 1.0, 0.0)));
+    f64 down = 1.96 * min(shape / 1.7, 1.0);
+    Camera { .eye = eye, .right = right, .up = cross(right, ahead), .ahead = ahead, .across = down / shape, .down = down, .shift = 0.60 }
+}
+
+// Where a point falls in a picture w by h, from its top left corner, and
+// how far off it is: `see` in the shaders, in CobaltC.
+fn Camera::see(ref<Camera, shared> c, P3 p, f64 w, f64 h) : P3
+{
+    P3 q = plus(p, times(c.eye, -1.0));
+    f64 off = dot(q, c.ahead);
+    p3((0.5 + 0.5 * dot(q, c.right) * c.across / off) * w, (0.5 - 0.5 * (dot(q, c.up) * c.down / off - c.shift)) * h, off)
+}
+
+// The other way: the place AWAY metres off that is seen at (u, v), each
+// from 0 to 1 from the top left.
+fn Camera::aim(ref<Camera, shared> c, f64 u, f64 v) : P3
+{
+    P3 d = plus(c.ahead, plus(times(c.right, (2.0 * u - 1.0) / c.across), times(c.up, (1.0 - 2.0 * v + c.shift) / c.down)));
+    plus(c.eye, times(d, (AWAY + c.eye.z) / max(0.0 - d.z, 0.05)))
+}
+
+// ------------------------------------------------------------ the shaders
+//
+// Each is GLSL, the card's language, kept here as lines of text. A
+// vertex shader runs once for each corner or point; a fragment shader
+// runs once for each pixel that is covered.
+
+fn joined(slice<str, shared> lines) : String
+{
+    String s = String::new();
+    foreach (l in lines)
+    {
+        String::append(&mut s, *l);
+        String::append(&mut s, "\n");
+    }
+    s
+}
+
+// What every shader that places something shares: where the camera is
+// and what it sees, and the clock.
+fn common() : String
+{
+    joined(&["uniform vec4 eye;",
+             "uniform vec4 right;",
+             "uniform vec4 up;",
+             "uniform vec4 ahead;",
+             "uniform vec4 lens;       // how much the lens enlarges across and up; how far it is shifted",
+             "uniform vec4 clock;      // seconds; the picture's height; the angles of the tower clock's two hands",
+             "float hash(float n) { return fract(sin(n * 12.9898) * 43758.5453); }",
+             "float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }",
+             "vec4 see(vec3 p)",
+             "{",
+             "    vec3 q = p - eye.xyz;",
+             "    float off = dot(q, ahead.xyz);",
+             "    if (off < 1.0) { return vec4(2.0, 2.0, 2.0, 1.0); }",
+             "    return vec4(dot(q, right.xyz) * lens.x, dot(q, up.xyz) * lens.y - lens.z * off, 0.0, off);",
+             "}",
+             "// Which way a place in the picture lies.",
+             "vec3 through(vec2 uv)",
+             "{",
+             "    vec2 at = (uv * 2.0 - 1.0 + vec2(0.0, lens.z)) / lens.xy;",
+             "    return normalize(ahead.xyz + right.xyz * at.x + up.xyz * at.y);",
+             "}"])
+}
+
+// One triangle that covers the whole picture, for the shaders that work
+// on every pixel.
+fn whole_vertex() : String
+{
+    joined(&["#version 330 core",
+             "out vec2 uv;",
+             "void main()",
+             "{",
+             "    uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);",
+             "    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);",
+             "}"])
+}
+
+// A shell's stars and their trails. No corner is sent: each finds from
+// its number alone which star it belongs to and how far back along the
+// trail, and from the shell's age where that star was then.
+fn spark_vertex() : String
+{
+    String s = joined(&["#version 330 core",
+             "out vec3 light;",
+             "uniform vec4 burst;      // where it bursts; seconds since",
+             "uniform vec4 shell;      // its kind; how far its stars fly; how long they burn; a number of its own",
+             "uniform vec4 tint;       // the first colour; how many stars",
+             "uniform vec4 turned;     // the second colour; pieces in a trail (0: the stars themselves, as points)",
+             "uniform vec4 motion;     // seconds to a piece of trail; how soon the air stops a star; how fast it falls; the wind",
+             "uniform sampler2D shape_at;"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["// Where star `i` is, `t` seconds after the burst.",
+             "vec3 flown(float i, float t)",
+             "{",
+             "    int kind = int(shell.x);",
+             "    float seed = shell.w;",
+             "    float far = 1.0 - exp(-motion.y * t);",
+             "    float reach = shell.y * (0.93 + 0.14 * hash(i * 1.7 + seed));",
+             "    vec3 p = burst.xyz;",
+             "    if (kind == 5)",
+             "    {",
+             "        // A sign: each star flies to its place in it and hangs there.",
+             "        vec2 to = texelFetch(shape_at, ivec2(int(i * 1024.0 / tint.w), int(seed)), 0).xy;",
+             "        float late = max(t - shell.z * 0.72, 0.0);",
+             "        p.xy += to * shell.y * (1.0 - exp(-5.0 * t));",
+             "        p += (vec3(hash(i), hash(i + 0.3), hash(i + 0.6)) - 0.5) * 9.0 * late;",
+             "        p.y -= 7.0 * late * late;",
+             "        return p;",
+             "    }",
+             "    if (kind == 6)",
+             "    {",
+             "        // A shell going up: `shell.y` high in `shell.z` seconds, drifting `wind` aside.",
+             "        float u = min(t / shell.z, 1.0);",
+             "        p.y += shell.y * u * (2.0 - u);",
+             "        p.x += motion.w * u + 0.7 * sin(t * 9.0 + seed) * (1.0 - u);",
+             "        return p;",
+             "    }",
+             "    vec3 d;",
+             "    if (kind == 7)",
+             "    {",
+             "        // A mine: a fan of stars thrown up from a barge.",
+             "        d = normalize(vec3((hash(i * 2.3 + seed) - 0.5) * 0.62 + motion.w * 0.05, 1.0, (hash(i * 3.9 + seed) - 0.5) * 0.3));",
+             "        reach *= 0.45 + 0.55 * hash(i * 5.3 + seed);",
+             "    }",
+             "    else if (kind == 2)",
+             "    {",
+             "        // A palm: a few thick arms, each of many stars.",
+             "        float arm = mod(i, 13.0);",
+             "        float a = arm * 2.39996 + seed;",
+             "        float y = 0.75 - 1.05 * (arm + 0.5) / 13.0;",
+             "        d = vec3(cos(a) * sqrt(1.0 - y * y), y, sin(a) * sqrt(1.0 - y * y));",
+             "        d += (vec3(hash(i + seed), hash(i * 1.3 + seed), hash(i * 1.9 + seed)) - 0.5) * 0.10;",
+             "        reach *= 0.55 + 0.45 * hash(i * 2.9 + seed);",
+             "    }",
+             "    else",
+             "    {",
+             "        float n = tint.w;",
+             "        float k = i;",
+             "        if (kind == 3 || kind == 4) { k = floor(i / 4.0); n = n / 4.0; }",
+             "        float y = 1.0 - 2.0 * (k + 0.5) / n;",
+             "        float a = k * 2.39996 + seed;",
+             "        d = vec3(cos(a) * sqrt(1.0 - y * y), y, sin(a) * sqrt(1.0 - y * y));",
+             "        if (kind == 1 && mod(i, 3.0) > 0.5)",
+             "        {",
+             "            // A ring, seen a little from the side, about a small ball.",
+             "            a = 6.28318 * k / n * 1.0;",
+             "            vec3 u = normalize(vec3(cos(seed), 0.35 * sin(seed * 3.0), 0.55));",
+             "            vec3 v = normalize(cross(u, vec3(0.3 * sin(seed * 5.0), 0.45, 1.0)));",
+             "            d = u * cos(a) + v * sin(a);",
+             "            reach = shell.y;",
+             "        }",
+             "        else if (kind == 1) { reach *= 0.42; }",
+             "        else if (kind == 9 && mod(i, 3.0) < 0.5) { reach *= 0.45; }",
+             "    }",
+             "    p += d * reach * far;",
+             "    p.y -= motion.z * (t - far / motion.y);",
+             "    p.x += motion.w * t;",
+             "    return p;",
+             "}",
+             "void main()",
+             "{",
+             "    int kind = int(shell.x);",
+             "    float seed = shell.w;",
+             "    float pieces = turned.w;",
+             "    float id = float(gl_VertexID);",
+             "    float i = id;",
+             "    float j = 0.0;",
+             "    if (pieces > 0.5)",
+             "    {",
+             "        float piece = floor(id * 0.5);",
+             "        i = floor(piece / pieces);",
+             "        j = mod(piece, pieces) + mod(id, 2.0);",
+             "    }",
+             "    float age = burst.w;",
+             "    float then = max(age - j * motion.x, 0.0);   // when this bit of the trail was left",
+             "    float since = age - then;",
+             "    float luck = hash(i * 3.1 + seed);",
+             "    float life = shell.z * (0.78 + 0.30 * luck);",
+             "    if (kind == 6) { life = shell.z; }",
+             "    vec3 p = flown(i, then);",
+             "    float b = 1.0 - smoothstep(0.72, 1.0, then / life);",
+             "    vec3 c = mix(tint.rgb, turned.rgb, smoothstep(0.30, 0.55, then / life));",
+             "    if (kind == 1 || kind == 9) { c = (mod(i, 3.0) < 0.5) ? turned.rgb : tint.rgb; }",
+             "    if (kind == 6 || kind == 7) { c = mix(tint.rgb, turned.rgb, luck); }",
+             "    if (kind == 3)",
+             "    {",
+             "        // Each star breaks into four, crosswise.",
+             "        float t = then - shell.z * 0.34;",
+             "        if (t > 0.0)",
+             "        {",
+             "            float a = mod(i, 4.0) * 1.5708 + floor(i / 4.0);",
+             "            p += (cos(a) * right.xyz + sin(a) * up.xyz) * shell.y * 0.42 * (1.0 - exp(-2.6 * t));",
+             "            c = turned.rgb;",
+             "        }",
+             "        else { b *= 0.35 * exp(-4.0 * max(age - shell.z * 0.34, 0.0)); }",
+             "    }",
+             "    if (kind == 4)",
+             "    {",
+             "        // Each star ends in a small burst of white sparks.",
+             "        float fuse = shell.z * (0.45 + 0.35 * hash(floor(i / 4.0) * 1.9 + seed));",
+             "        float t = then - fuse;",
+             "        if (t > 0.0)",
+             "        {",
+             "            vec3 d = vec3(hash(i * 1.1 + seed), hash(i * 1.7 + seed), hash(i * 2.1 + seed)) - 0.5;",
+             "            p = flown(i, fuse) + normalize(d) * 11.0 * (1.0 - exp(-5.0 * t));",
+             "            b = 4.0 * exp(-3.2 * t) * step(0.35, hash(i + floor(age * 30.0)));",
+             "            c = vec3(1.0, 0.86, 0.62);",
+             "        }",
+             "        else { b *= 0.35; }",
+             "    }",
+             "    if (kind == 8 && then > 0.5)",
+             "    {",
+             "        // Strobes: dark, and flashing each in its own time.",
+             "        b *= (hash(i * 7.7 + floor(age * 9.0 + luck * 9.0)) > 0.80) ? 3.4 : 0.10;",
+             "    }",
+             "    if (kind == 5) { b = (1.0 - smoothstep(0.75, 1.0, then / life)) * (0.75 + 0.45 * sin(age * 7.0 + luck * 60.0)); }",
+             "    // Stars start white hot.",
+             "    c = mix(c, vec3(1.0, 0.93, 0.80), 0.75 * exp(-7.0 * then) * float(kind != 5 && kind != 6));",
+             "    if (pieces > 0.5)",
+             "    {",
+             "        // What a star leaves behind it sinks, spreads, cools and glitters.",
+             "        float left = 1.0 - j / pieces;",
+             "        b *= left * left * 0.62;",
+             "        float glitter = hash(i * 0.71 + floor(j) * 1.37 + floor(age * 24.0) * 0.113);",
+             "        b *= mix(1.0, 0.35 + 1.5 * glitter * glitter, smoothstep(0.05, 0.6, since));",
+             "        p.y -= 2.2 * since * since;",
+             "        p.xz += vec2(sin(then * 31.0 + i * 2.4), cos(then * 27.0 + i * 1.7)) * since * (kind == 6 ? 1.6 : 0.9);",
+             "        c = mix(c, c * vec3(1.0, 0.62, 0.32), smoothstep(0.1, 1.2, since));",
+             "    }",
+             "    else { b *= 1.7; }",
+             "    light = c * b;",
+             "    gl_Position = see(p);",
+             "    // Both ends of a piece must go together, or a line would be drawn to",
+             "    // where the other is put: the piece is gone when its older end was",
+             "    // left by a star already out.",
+             "    float older = max(age - (floor(j) + ((pieces > 0.5) ? 1.0 - mod(id, 2.0) : 0.0)) * motion.x, 0.0);",
+             "    if (age < 0.0 || older > life * ((kind == 4) ? 1.35 : 1.0)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }",
+             "    gl_PointSize = clamp(clock.y * 0.5 * lens.y * 2.0 / gl_Position.w, 2.0, 9.0);",
+             "}"]));
+    s
+}
+
+// A piece of trail; the card softens the line's edges through the last
+// number.
+fn trail_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec3 light;",
+             "out vec4 colour;",
+             "void main() { colour = vec4(light, 1.0); }"])
+}
+
+// A star itself: a round soft point.
+fn star_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec3 light;",
+             "out vec4 colour;",
+             "void main()",
+             "{",
+             "    vec2 q = gl_PointCoord * 2.0 - 1.0;",
+             "    colour = vec4(light * exp(-3.2 * dot(q, q)), 1.0);",
+             "}"])
+}
+
+// The smoke, a quarter the size of the picture: where shells have burst
+// it hangs and drifts, and whatever is burning lights it. Its thickness
+// goes in the last number.
+fn haze_fragment() : String
+{
+    String s = joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform vec4 light_at[12];     // where the brightest shells are, and how big",
+             "uniform vec4 light_of[12];     // their light; how much of it is the flash",
+             "uniform vec4 puff_at[20];      // smoke: where, and how much"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["float noise(vec2 p)",
+             "{",
+             "    vec2 i = floor(p);",
+             "    vec2 f = p - i;",
+             "    f = f * f * (3.0 - 2.0 * f);",
+             "    return mix(mix(hash2(i), hash2(i + vec2(1.0, 0.0)), f.x), mix(hash2(i + vec2(0.0, 1.0)), hash2(i + 1.0), f.x), f.y);",
+             "}",
+             "float cloud(vec2 p)",
+             "{",
+             "    float sum = 0.0;",
+             "    float part = 0.5;",
+             "    for (int i = 0; i < 5; i++)",
+             "    {",
+             "        sum += part * noise(p);",
+             "        p = mat2(1.6, 1.2, -1.2, 1.6) * p + 3.1;",
+             "        part *= 0.5;",
+             "    }",
+             "    return sum;",
+             "}",
+             "void main()",
+             "{",
+             "    vec3 d = through(uv);",
+             "    if (d.y < -0.12) { colour = vec4(0.0); return; }",
+             "    vec2 at = eye.xy + d.xy * (380.0 / max(-d.z, 0.05));",
+             "    vec2 q = at * 0.013 + vec2(-clock.x * 0.045, clock.x * 0.012);",
+             "    float curl = cloud(q * 0.6 + 7.0);",
+             "    float wisp = cloud(q + curl * 1.7);",
+             "    float much = 0.05;",
+             "    for (int i = 0; i < 20; i++)",
+             "    {",
+             "        vec2 off = (at - puff_at[i].xy) / puff_at[i].z;",
+             "        much += puff_at[i].w * exp(-dot(off, off) * (0.6 + 1.3 * curl));",
+             "    }",
+             "    float smoke = 1.0 - exp(-much * (0.05 + 1.5 * smoothstep(0.30, 0.75, wisp)));",
+             "    vec3 sum = vec3(0.0);",
+             "    for (int i = 0; i < 12; i++)",
+             "    {",
+             "        vec2 off = at - light_at[i].xy;",
+             "        float r2 = dot(off, off);",
+             "        float size = light_at[i].w;",
+             "        sum += light_of[i].rgb * (smoke * 0.085 / (1.0 + r2 / (size * size)) + 0.006 / (1.0 + r2 / (size * size * 0.4))",
+             "                                  + 0.7 * light_of[i].w * exp(-r2 / (size * size * 0.035)));",
+             "    }",
+             "    // The town's own light on the smoke.",
+             "    sum += smoke * vec3(0.007, 0.006, 0.008);",
+             "    colour = vec4(sum, smoke);",
+             "}"]));
+    s
+}
+
+// The night over the town: stars, the lit smoke, and the town itself,
+// windows, clock tower and all.
+fn sky_fragment() : String
+{
+    String s = joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform sampler2D haze;",
+             "uniform vec4 glare;      // the light of all that is burning"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["// The town's outline, one row of houses: how high it is at `x`, and",
+             "// where in the house `x` is (0 to 1).",
+             "vec3 row(float x, float wide, float salt, float low, float tall)",
+             "{",
+             "    float n = floor(x / wide);",
+             "    float a = hash(n * 1.31 + salt);",
+             "    float middle = (n + 0.5) * wide;",
+             "    float rise = exp(-pow((middle - 150.0) / 170.0, 2.0)) + 0.75 * exp(-pow((middle + 420.0) / 130.0, 2.0));",
+             "    float high = low + tall * (0.25 * a + rise * (0.35 + 0.65 * hash(n * 2.17 + salt)));",
+             "    float f = fract(x / wide);",
+             "    float narrow = 0.04 + 0.12 * hash(n + salt * 3.0);",
+             "    if (f < narrow || f > 1.0 - narrow) { high = low * 0.6; }",
+             "    // Some step in toward the top.",
+             "    else if (a > 0.55 && abs(f - 0.5) > 0.24) { high *= 0.86; }",
+             "    return vec3(high, f, n + salt * 57.0);",
+             "}",
+             "vec3 windows(vec2 p, float house, float lit)",
+             "{",
+             "    vec2 cell = p / vec2(4.6, 5.4);",
+             "    vec2 n = floor(cell);",
+             "    vec2 f = cell - n;",
+             "    float on = step(1.0 - lit, hash2(n + house * 1.7)) * step(0.22, f.x) * step(f.x, 0.80) * step(0.28, f.y) * step(f.y, 0.78);",
+             "    float warm = hash2(n * 1.3 + house);",
+             "    return on * mix(vec3(0.34, 0.19, 0.07), vec3(0.20, 0.23, 0.27), step(0.72, warm)) * (0.35 + 0.9 * warm);",
+             "}",
+             "void main()",
+             "{",
+             "    vec3 d = through(uv);",
+             "    // Nearer than the far shore is water, which is made last.",
+             "    if (eye.y + d.y * (900.0 / max(-d.z, 0.05)) < 0.0) { colour = vec4(0.0, 0.0, 0.0, 1.0); return; }",
+             "    float e = max(d.y, 0.0);",
+             "    vec4 smoke = texture(haze, uv);",
+             "    vec3 c = mix(vec3(0.010, 0.012, 0.028), vec3(0.0012, 0.0022, 0.009), smoothstep(0.0, 0.55, e));",
+             "    c += vec3(0.040, 0.022, 0.012) * exp(-e * 11.0);",
+             "    // Stars: a chance of one in each square of a grid on the sky.",
+             "    vec2 grid = vec2(atan(d.x, -d.z), asin(d.y)) * 60.0;",
+             "    vec2 n = floor(grid);",
+             "    float luck = hash2(n);",
+             "    vec2 spot = vec2(hash2(n + 3.7), hash2(n + 9.1)) * 0.8 + 0.1;",
+             "    float r = length(grid - n - spot);",
+             "    c += vec3(0.8, 0.88, 1.0) * exp(-r * r * 500.0) * step(0.62, luck) * (luck - 0.55) * 0.8 * (0.8 + 0.2 * sin(clock.x * 2.0 + luck * 99.0));",
+             "    c = c * (1.0 - 0.85 * smoke.a) + smoke.rgb;",
+             "    // The town, about 900 metres off across the water, in two rows.",
+             "    vec2 far = eye.xy + d.xy * (900.0 / max(-d.z, 0.05));",
+             "    if (far.y < 260.0)",
+             "    {",
+             "        vec3 back = row(far.x + 13.0, 46.0, 2.0, 26.0, 150.0);",
+             "        if (far.y < back.x)",
+             "        {",
+             "            c = vec3(0.0055, 0.0065, 0.013) + windows(far, back.z, 0.34) * 0.55 + glare.rgb * 0.0035;",
+             "            c += vec3(0.020, 0.012, 0.007) * exp(-far.y * 0.05);",
+             "        }",
+             "        float mast = abs(fract((far.x + 13.0) / 46.0) - 0.5) * 46.0;",
+             "        float top = row((floor((far.x + 13.0) / 46.0) + 0.5) * 46.0, 46.0, 2.0, 26.0, 150.0).x;",
+             "        if (top > 118.0)",
+             "        {",
+             "            if (mast < 0.7 && far.y >= top && far.y < top + 26.0) { c = vec3(0.004); }",
+             "            float lamp = length(vec2(mast, far.y - top - 26.0));",
+             "            c += vec3(1.0, 0.06, 0.03) * exp(-lamp * lamp * 0.35) * (0.5 + 0.5 * sin(clock.x * 2.6 + top));",
+             "        }",
+             "        vec3 front = row(far.x, 33.0, 5.0, 15.0, 64.0);",
+             "        if (far.y < front.x)",
+             "        {",
+             "            c = vec3(0.0030, 0.0036, 0.0075) + windows(far + 1.7, front.z, 0.42) * 0.8 + glare.rgb * 0.0055 * (0.4 + 0.6 * front.y);",
+             "            c += vec3(0.030, 0.017, 0.008) * exp(-far.y * 0.10);",
+             "        }",
+             "        // Lamps along the quay.",
+             "        float lamp = length(vec2((fract(far.x / 17.0) - 0.5) * 17.0, far.y - 5.0));",
+             "        c += vec3(1.0, 0.62, 0.28) * 0.9 * exp(-lamp * lamp * 0.45);",
+             "        // The clock tower stands nearer, on the left.",
+             "        vec2 t = eye.xy + d.xy * (640.0 / max(-d.z, 0.05)) - vec2(-268.0, 0.0);",
+             "        float half_wide = (t.y < 92.0) ? 13.0 : ((t.y < 134.0) ? 19.0 : ((t.y < 139.0) ? 21.5 : 17.0 * (1.0 - (t.y - 139.0) / 44.0)));",
+             "        if (t.y < 183.0 && abs(t.x) < half_wide)",
+             "        {",
+             "            c = vec3(0.020, 0.016, 0.013) * (0.55 + 0.45 * smoothstep(0.0, 130.0, t.y)) * (0.8 + 0.2 * step(0.5, fract(t.y / 7.0)));",
+             "            c += glare.rgb * 0.006 * (0.5 + 0.5 * t.x / half_wide);",
+             "            if (t.y < 86.0 && t.y > 8.0) { c += vec3(0.30, 0.17, 0.06) * step(abs(abs(t.x) - 6.0), 1.3) * step(0.45, fract(t.y / 13.0)); }",
+             "            if (t.y > 139.0) { c = vec3(0.008, 0.017, 0.016) + glare.rgb * 0.005; }",
+             "            vec2 q = t - vec2(0.0, 113.0);",
+             "            float ring = length(q);",
+             "            float px = 640.0 * 2.0 / (clock.y * lens.y);        // a pixel, in metres there",
+             "            if (ring < 17.0)",
+             "            {",
+             "                vec3 face = vec3(0.80, 0.68, 0.44) * (1.0 - 0.25 * ring / 17.0);",
+             "                float a = atan(q.x, q.y);",
+             "                float mark = abs(fract(a / 6.28318 * 12.0 + 0.5) - 0.5) / 12.0 * 6.28318 * ring;",
+             "                float ink = smoothstep(px, 0.0, mark - 0.55) * step(12.6, ring) * step(ring, 15.6);",
+             "                vec2 h = vec2(sin(clock.z), cos(clock.z));",
+             "                vec2 m = vec2(sin(clock.w), cos(clock.w));",
+             "                ink = max(ink, smoothstep(px, 0.0, length(q - h * clamp(dot(q, h), -1.5, 8.5)) - 1.10));",
+             "                ink = max(ink, smoothstep(px, 0.0, length(q - m * clamp(dot(q, m), -2.0, 13.5)) - 0.65));",
+             "                c = mix(face, vec3(0.012, 0.010, 0.010), ink);",
+             "            }",
+             "            else if (ring < 18.2) { c = vec3(0.10, 0.075, 0.03); }",
+             "        }",
+             "    }",
+             "    colour = vec4(c, 1.0);",
+             "}"]));
+    s
+}
+
+// The picture at a quarter of its size, each pixel the mean of sixteen.
+// `reach.z` is light too weak to glow.
+fn shrink_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform sampler2D from;",
+             "uniform vec4 reach;",
+             "void main()",
+             "{",
+             "    vec3 c = 0.25 * (texture(from, uv + vec2(-reach.x, -reach.y)).rgb + texture(from, uv + vec2(reach.x, -reach.y)).rgb",
+             "                     + texture(from, uv + vec2(-reach.x, reach.y)).rgb + texture(from, uv + vec2(reach.x, reach.y)).rgb);",
+             "    colour = vec4(max(c - reach.z, 0.0), 1.0);",
+             "}"])
+}
+
+// A blur along one line: nine readings weighted as a bell curve.
+fn blur_fragment() : String
+{
+    joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform sampler2D from;",
+             "uniform vec4 reach;",
+             "void main()",
+             "{",
+             "    vec4 sum = texture(from, uv) * 0.227027;",
+             "    sum += (texture(from, uv + reach.xy) + texture(from, uv - reach.xy)) * 0.1945946;",
+             "    sum += (texture(from, uv + 2.0 * reach.xy) + texture(from, uv - 2.0 * reach.xy)) * 0.1216216;",
+             "    sum += (texture(from, uv + 3.0 * reach.xy) + texture(from, uv - 3.0 * reach.xy)) * 0.054054;",
+             "    sum += (texture(from, uv + 4.0 * reach.xy) + texture(from, uv - 4.0 * reach.xy)) * 0.016216;",
+             "    colour = sum;",
+             "}"])
+}
+
+// The finished pixel: the water, which gives back the sky and town
+// broken up by its ripples; the glow; and a curve like film's.
+fn finish_fragment() : String
+{
+    String s = joined(&["#version 330 core",
+             "in vec2 uv;",
+             "out vec4 colour;",
+             "uniform sampler2D scene;",
+             "uniform sampler2D glow;",
+             "uniform sampler2D wide_glow;",
+             "uniform vec4 fade;       // how far the picture has faded in"]);
+    String::append(&mut s, &common());
+    String::append(&mut s, &joined(&["float swell(vec2 p)",
+             "{",
+             "    vec2 i = floor(p);",
+             "    vec2 f = p - i;",
+             "    f = f * f * (3.0 - 2.0 * f);",
+             "    return mix(mix(hash2(i), hash2(i + vec2(1.0, 0.0)), f.x), mix(hash2(i + vec2(0.0, 1.0)), hash2(i + 1.0), f.x), f.y) - 0.5;",
+             "}",
+             "// What is seen along `d`, sharp or soft.",
+             "vec3 seen(vec3 d, float soft)",
+             "{",
+             "    float off = max(dot(d, ahead.xyz), 0.05);",
+             "    vec2 at = 0.5 + 0.5 * vec2(dot(d, right.xyz) * lens.x, dot(d, up.xyz) * lens.y) / off - vec2(0.0, 0.5 * lens.z);",
+             "    float out_of = smoothstep(1.25, 0.95, at.y);",
+             "    at = clamp(at, 0.002, 0.998);",
+             "    return mix(texture(scene, at).rgb, texture(glow, at).rgb, soft) * out_of;",
+             "}",
+             "void main()",
+             "{",
+             "    vec3 c = texture(scene, uv).rgb;",
+             "    vec3 d = through(uv);",
+             "    if (eye.y + d.y * (900.0 / max(-d.z, 0.05)) < 0.0)",
+             "    {",
+             "        float far = min(eye.y / -d.y, 900.0);",
+             "        vec2 at = eye.xz + d.xz * far;",
+             "        float t = clock.x;",
+             "        vec2 big = vec2(swell(at * vec2(0.07, 0.16) + vec2(t * 0.35, t * 0.55)), swell(at * vec2(0.08, 0.19) + vec2(-t * 0.25, t * 0.6) + 40.0));",
+             "        vec2 small = vec2(swell(at * vec2(0.36, 0.75) + vec2(t * 0.9, -t * 1.1) + 9.0), swell(at * vec2(0.33, 0.85) + vec2(-t, t * 1.2) + 70.0));",
+             "        vec2 lean = big * 0.24 + small * 0.22 * clamp(260.0 / far, 0.25, 1.0);",
+             "        vec3 r = reflect(d, normalize(vec3(lean.x * 0.55, 1.0, lean.y)));",
+             "        r.y = abs(r.y) + 0.004;",
+             "        vec3 s = reflect(d, normalize(vec3(-lean.y * 0.4, 1.0, lean.x * 1.5 + 0.03)));",
+             "        s.y = abs(s.y) + 0.004;",
+             "        float gives = 0.06 + 0.94 * pow(1.0 - min(-d.y + abs(lean.y) * 0.4, 1.0), 4.0);",
+             "        vec3 back = 0.60 * seen(normalize(r), 0.35) + 0.40 * seen(normalize(s), 0.75);",
+             "        // The slopes too small to see draw every light out toward us.",
+             "        for (int i = 0; i < 4; i++)",
+             "        {",
+             "            vec3 q = vec3(d.x + lean.x * 0.3, 0.10 + 0.12 * float(i) + lean.y * 0.4, d.z);",
+             "            back += 0.22 * seen(normalize(q), 1.0);",
+             "        }",
+             "        c += vec3(0.0010, 0.0022, 0.0048) + back * gives;",
+             "        // Five barges, from which it is all fired.",
+             "        float to = (-380.0 - eye.z) / min(d.z, -0.05);",
+             "        vec2 b = eye.xy + d.xy * to;",
+             "        float along = b.x - 100.0 * floor(b.x / 100.0 + 0.5);",
+             "        if (abs(b.x) < 230.0 && b.y > -0.5 && b.y < 3.2 + 1.4 * step(abs(along), 5.0) && abs(along) < 13.0) { c = vec3(0.004, 0.005, 0.008); }",
+             "        vec2 lamp = vec2(abs(along) - 12.0, b.y - 4.2);",
+             "        if (abs(b.x) < 230.0) { c += vec3(1.0, 0.25, 0.08) * exp(-dot(lamp, lamp) * 1.6) * 0.7; }",
+             "    }",
+             "    c += 0.60 * texture(glow, uv).rgb + 0.75 * texture(wide_glow, uv).rgb;",
+             "    vec2 off = uv - 0.5;",
+             "    c *= (1.0 - 0.7 * dot(off, off)) * fade.x;",
+             "    vec3 shown = pow(1.0 - exp(-c * 1.6), vec3(0.4545));",
+             "    float grain = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);",
+             "    colour = vec4(shown + (grain - 0.5) / 255.0, 1.0);",
+             "}"]));
+    s
+}
+
+// All of them, for the tests.
+fn shaders() : Vec<String>
+{
+    Vec<String> all = Vec::new();
+    Vec::push(&mut all, whole_vertex());
+    Vec::push(&mut all, spark_vertex());
+    Vec::push(&mut all, trail_fragment());
+    Vec::push(&mut all, star_fragment());
+    Vec::push(&mut all, haze_fragment());
+    Vec::push(&mut all, sky_fragment());
+    Vec::push(&mut all, shrink_fragment());
+    Vec::push(&mut all, blur_fragment());
+    Vec::push(&mut all, finish_fragment());
+    all
+}
+
+// --------------------------------------------------------------- the card
+
+// The window and its OpenGL context: C's objects, destroyed in the
+// reverse of the order they were made. Everything made on the card goes
+// with the context.
+resource struct Card
+{
+    rawptr<u8> window;
+    rawptr<u8> context;
+}
+
+fn Card::drop(ref<Card, exclusive> self)
+{
+    unsafe
+    {
+        SDL_GL_DeleteContext(self.context);
+        SDL_DestroyWindow(self.window);
+        SDL_Quit();
+    }
+}
+
+fn sdl_error() : String
+{
+    unsafe
+    {
+        if (Ok(s) = String::from_c(SDL_GetError())) { return s; }
+    }
+    String::new()
+}
+
+// A window with OpenGL 3.3 behind it, or the whole screen. `hidden` is
+// for the runs that only save a picture or check: the card works just
+// the same for a window that is never shown.
+fn Card::open(bool hidden, bool full) : Result<Card, String>
+{
+    unsafe
+    {
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) { return Err(sdl_error()); }
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        u32 flags = if (hidden) { SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN } else { SDL_WINDOW_OPENGL };
+        if (full) { flags = flags | SDL_WINDOW_FULLSCREEN_DESKTOP; }
+        rawptr<u8> window = SDL_CreateWindow(str_ptr("Fireworks"), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720, flags);
+        if (is_null(window))
+        {
+            String e = sdl_error();
+            SDL_Quit();
+            return Err(e);
+        }
+        rawptr<u8> context = SDL_GL_CreateContext(window);
+        if (is_null(context))
+        {
+            String e = sdl_error();
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return Err(e);
+        }
+        // A new picture each time the screen is ready for one, and no oftener.
+        SDL_GL_SetSwapInterval(if (hidden) { 0 } else { 1 });
+        Ok(Card { .window = window, .context = context })
+    }
+}
+
+// What the card calls itself and its OpenGL.
+fn card_name() : String
+{
+    String s = String::new();
+    unsafe
+    {
+        if (Ok(r) = String::from_c(glGetString(GL_RENDERER))) { String::append(&mut s, &r); }
+        String::append(&mut s, ", OpenGL ");
+        if (Ok(v) = String::from_c(glGetString(GL_VERSION))) { String::append(&mut s, &v); }
+    }
+    s
+}
+
+// A shader compiled by the card's driver, or what the driver said of it.
+fn shader(u32 kind, ref<String, shared> text) : Result<u32, String>
+{
+    slice<u8, shared> bytes = StringView::as_bytes(text);
+    rawptr<u8> start = rawptr_of(&bytes[0]);
+    i32 length = narrow<i32>(slice_len(bytes));
+    unsafe
+    {
+        u32 s = glCreateShader(kind);
+        glShaderSource(s, 1, rawptr_of(&start), rawptr_of(&length));
+        glCompileShader(s);
+        i32 fine = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, rawptr_of(&mut fine));
+        if (fine == 0)
+        {
+            array<u8, 2048> said = [0; 2048];
+            glGetShaderInfoLog(s, 2047, null_rawptr<i32>(), rawptr_of(&mut said[0]));
+            String e = "a shader would not compile: ";
+            if (Ok(t) = String::from_c(rawptr_of(&said[0]))) { String::append(&mut e, &t); }
+            return Err(e);
+        }
+        Ok(s)
+    }
+}
+
+// A vertex shader and a fragment shader joined into a program.
+fn program(String vertex, String fragment) : Result<u32, String>
+{
+    u32 v = shader(GL_VERTEX_SHADER, &vertex)?;
+    u32 f = shader(GL_FRAGMENT_SHADER, &fragment)?;
+    unsafe
+    {
+        u32 p = glCreateProgram();
+        glAttachShader(p, v);
+        glAttachShader(p, f);
+        glLinkProgram(p);
+        i32 fine = 0;
+        glGetProgramiv(p, GL_LINK_STATUS, rawptr_of(&mut fine));
+        if (fine == 0)
+        {
+            array<u8, 2048> said = [0; 2048];
+            glGetProgramInfoLog(p, 2047, null_rawptr<i32>(), rawptr_of(&mut said[0]));
+            String e = "a program would not link: ";
+            if (Ok(t) = String::from_c(rawptr_of(&said[0]))) { String::append(&mut e, &t); }
+            return Err(e);
+        }
+        Ok(p)
+    }
+}
+
+// Four numbers given to a program in use, under a name its shaders know.
+fn give(u32 p, str name, f64 x, f64 y, f64 z, f64 w)
+{
+    unsafe
+    {
+        glUniform4f(glGetUniformLocation(p, str_ptr(name)), to_float<f32>(x), to_float<f32>(y), to_float<f32>(z), to_float<f32>(w));
+    }
+}
+
+// Which texture unit a program reads under a name.
+fn give_unit(u32 p, str name, i32 unit)
+{
+    unsafe
+    {
+        glUniform1i(glGetUniformLocation(p, str_ptr(name)), unit);
+    }
+}
+
+// A picture on the card, w by h, of the kind `inner`, read smoothly
+// between its pixels or not.
+fn new_texture(i32 w, i32 h, u32 inner, bool smooth) : u32
+{
+    u32 t = 0;
+    unsafe
+    {
+        glGenTextures(1, rawptr_of(&mut t));
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexImage2D(GL_TEXTURE_2D, 0, narrow<i32>(inner), w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, null_rawptr<u8>());
+        i32 how = narrow<i32>(if (smooth) { GL_LINEAR } else { GL_NEAREST });
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, how);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, how);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, narrow<i32>(GL_CLAMP_TO_EDGE));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, narrow<i32>(GL_CLAMP_TO_EDGE));
+    }
+    t
+}
+
+// Something to draw into that is a texture and not the window.
+fn new_target(u32 texture) : Result<u32, String>
+{
+    u32 f = 0;
+    unsafe
+    {
+        glGenFramebuffers(1, rawptr_of(&mut f));
+        glBindFramebuffer(GL_FRAMEBUFFER, f);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            return Err("the card will not draw into a texture of floats");
+        }
+    }
+    Ok(f)
+}
+
+fn new_list() : u32
+{
+    u32 a = 0;
+    unsafe
+    {
+        glGenVertexArrays(1, rawptr_of(&mut a));
+        glBindVertexArray(a);
+    }
+    a
+}
+
+// How much is asked of the card: the picture's size and the number of
+// stars, in hundredths.
+struct Quality
+{
+    i32 size;
+    i32 stars;
+}
+
+const usize QUALITIES = 4;
+
+fn quality(usize i) : Quality
+{
+    array<Quality, QUALITIES> all = [Quality { .size = 100, .stars = 100 }, Quality { .size = 80, .stars = 80 }, Quality { .size = 65, .stars = 60 },
+                                     Quality { .size = 50, .stars = 40 }];
+    all[i]
+}
+
+// What pictures are drawn into, all of a size that goes with the window.
+struct Plates
+{
+    i32 out_w;
+    i32 out_h;
+    i32 w;
+    i32 h;
+    u32 scene;
+    u32 scene_to;
+    u32 haze;
+    u32 haze_to;
+    array<u32, 2> glow;
+    array<u32, 2> glow_to;
+    array<u32, 2> wide;
+    array<u32, 2> wide_to;
+}
+
+fn Plates::new(i32 out_w, i32 out_h, Quality q) : Result<Plates, String>
+{
+    i32 w = max(out_w * q.size / 100, 16);
+    i32 h = max(out_h * q.size / 100, 16);
+    u32 scene = new_texture(w, h, GL_RGBA16F, true);
+    u32 haze = new_texture(w / 4, h / 4, GL_RGBA16F, true);
+    array<u32, 2> glow = [new_texture(w / 4, h / 4, GL_RGBA16F, true), new_texture(w / 4, h / 4, GL_RGBA16F, true)];
+    array<u32, 2> wide = [new_texture(w / 16, h / 16, GL_RGBA16F, true), new_texture(w / 16, h / 16, GL_RGBA16F, true)];
+    Ok(Plates { .out_w = out_w, .out_h = out_h, .w = w, .h = h, .scene = scene, .scene_to = new_target(scene)?, .haze = haze,
+                .haze_to = new_target(haze)?, .glow = glow, .glow_to = [new_target(glow[0])?, new_target(glow[1])?], .wide = wide,
+                .wide_to = [new_target(wide[0])?, new_target(wide[1])?] })
+}
+
+// The card's memory given back, before plates of another size are made.
+fn Plates::free(Plates p)
+{
+    array<u32, 6> textures = [p.scene, p.haze, p.glow[0], p.glow[1], p.wide[0], p.wide[1]];
+    array<u32, 6> targets = [p.scene_to, p.haze_to, p.glow_to[0], p.glow_to[1], p.wide_to[0], p.wide_to[1]];
+    unsafe
+    {
+        glDeleteFramebuffers(6, rawptr_of(&targets[0]));
+        glDeleteTextures(6, rawptr_of(&textures[0]));
+    }
+}
+
+// Everything of ours on the card, by the names the card gave.
+struct Gpu
+{
+    u32 trail;              // the programs
+    u32 star;
+    u32 haze;
+    u32 sky;
+    u32 shrink;
+    u32 blur;
+    u32 finish;
+    u32 nothing;            // a list of corners with nothing in it
+    u32 shape_at;           // the signs
+}
+
+fn Gpu::new() : Result<Gpu, String>
+{
+    Vec<f32> all = signs();
+    u32 shape_at = new_texture(narrow<i32>(SPOTS), narrow<i32>(SIGNS), GL_RGBA32F, false);
+    unsafe
+    {
+        glTexImage2D(GL_TEXTURE_2D, 0, narrow<i32>(GL_RGBA32F), narrow<i32>(SPOTS), narrow<i32>(SIGNS), 0, GL_RGBA, GL_FLOAT,
+                     reinterpret_ptr<u8>(rawptr_of(&all[0])));
+        glEnable(GL_PROGRAM_POINT_SIZE);
+    }
+    Gpu g = Gpu { .trail = program(spark_vertex(), trail_fragment())?, .star = program(spark_vertex(), star_fragment())?,
+                  .haze = program(whole_vertex(), haze_fragment())?, .sky = program(whole_vertex(), sky_fragment())?,
+                  .shrink = program(whole_vertex(), shrink_fragment())?, .blur = program(whole_vertex(), blur_fragment())?,
+                  .finish = program(whole_vertex(), finish_fragment())?, .nothing = new_list(), .shape_at = shape_at };
+    unsafe
+    {
+        if (glGetError() != 0) { return Err("the card refused something while being set up"); }
+    }
+    Ok(g)
+}
+
+fn bind(i32 unit, u32 texture)
+{
+    unsafe
+    {
+        glActiveTexture(GL_TEXTURE0 + narrow<u32>(unit));
+        glBindTexture(GL_TEXTURE_2D, texture);
+    }
+}
+
+// Draws into `to`, w by h, from now on.
+fn onto(u32 to, i32 w, i32 h)
+{
+    unsafe
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, to);
+        glViewport(0, 0, w, h);
+    }
+}
+
+fn draw(u32 shape, i32 count)
+{
+    unsafe { glDrawArrays(shape, 0, count); }
+}
+
+// A program put to use, told the time and the camera.
+fn ready(u32 p, ref<Camera, shared> c, f64 t, i32 high)
+{
+    unsafe { glUseProgram(p); }
+    // The clock for water and smoke goes round after an hour or so: the
+    // card's numbers are too short to count seconds for days.
+    f64 round = t - floor(t / 4000.0) * 4000.0;
+    Hands h = hands(t);
+    give(p, "eye", c.eye.x, c.eye.y, c.eye.z, 0.0);
+    give(p, "right", c.right.x, c.right.y, c.right.z, 0.0);
+    give(p, "up", c.up.x, c.up.y, c.up.z, 0.0);
+    give(p, "ahead", c.ahead.x, c.ahead.y, c.ahead.z, 0.0);
+    give(p, "lens", c.across, c.down, c.shift, 0.0);
+    give(p, "clock", round, to_float<f64>(high), h.hour, h.minute);
+}
+
+fn give_list(u32 p, str name, slice<f32, shared> v)
+{
+    unsafe { glUniform4fv(glGetUniformLocation(p, str_ptr(name)), narrow<i32>(slice_len(v) / 4), rawptr_of(&v[0])); }
+}
+
+// One shell, its trails as lines or its stars as points; how many
+// corners that was.
+fn Shell::draw(ref<Shell, shared> s, u32 p, f64 t, bool trails, i32 share) : i32
+{
+    i32 stars = max(s.stars * share / 100, 8);
+    if (s.kind == CROSSETTE || s.kind == CRACKLE) { stars = stars / 4 * 4; }
+    if (s.kind == SIGN) { stars = s.stars; }
+    give(p, "burst", s.place.x, s.place.y, s.place.z, t - s.at);
+    give(p, "shell", to_float<f64>(s.kind), s.size, s.life, s.seed);
+    give(p, "tint", s.tint.x, s.tint.y, s.tint.z, to_float<f64>(stars));
+    give(p, "turned", s.turned.x, s.turned.y, s.turned.z, if (trails) { to_float<f64>(s.pieces) } else { 0.0 });
+    give(p, "motion", s.step, s.drag, s.fall, s.wind);
+    i32 count = if (trails) { stars * s.pieces * 2 } else { stars };
+    draw(if (trails) { GL_LINES } else { GL_POINTS }, count);
+    count
+}
+
+// The same shell while it climbs: a few sparks one after another.
+fn Shell::draw_rise(ref<Shell, shared> s, u32 p, f64 t) : i32
+{
+    give(p, "burst", s.from.x, s.from.y, s.from.z, t - s.at + s.rise);
+    give(p, "shell", to_float<f64>(RISING), s.place.y - s.from.y, s.rise, s.seed);
+    give(p, "tint", 1.0, 0.62, 0.25, 5.0);
+    give(p, "turned", 1.0, 0.45, 0.14, 26.0);
+    give(p, "motion", 0.022, 1.0, 0.0, s.place.x - s.from.x);
+    draw(GL_LINES, 5 * 26 * 2);
+    5 * 26 * 2
+}
+
+// One shader run over every pixel of a target w by h, reading `from`.
+fn Gpu::pass(ref<Gpu, shared> g, u32 p, u32 from, u32 to, i32 w, i32 h, f64 reach_x, f64 reach_y, f64 weak)
+{
+    onto(to, w, h);
+    unsafe { glUseProgram(p); }
+    give(p, "reach", reach_x, reach_y, weak, 0.0);
+    give_unit(p, "from", 0);
+    bind(0, from);
+    draw(GL_TRIANGLES, 3);
+}
+
+// The shells that light the smoke most, and the thickest smoke: numbers
+// for the card, four to each light, its colour and each cloud.
+struct Lit
+{
+    array<f32, 48> at;
+    array<f32, 48> of;
+    array<f32, 80> puffs;
+    P3 glare;           // the light of all of them
+}
+
+fn lit(slice<Shell, shared> shells, f64 t) : Lit
+{
+    Lit out = Lit { .at = [0.0; 48], .of = [0.0; 48], .puffs = [0.0; 80], .glare = p3(0.0, 0.0, 0.0) };
+    // A size of nothing would be divided by.
+    foreach (i in 0..LIGHTS) { out.at[i * 4 + 3] = 1.0; }
+    foreach (i in 0..PUFFS) { out.puffs[i * 4 + 2] = 1.0; }
+    array<f64, LIGHTS> best = [0.0; LIGHTS];
+    array<f64, PUFFS> thick = [0.0; PUFFS];
+    foreach (s in shells)
+    {
+        f64 age = t - s.at;
+        Light b = shine(&*s, age);
+        if (b.all > 0.0)
+        {
+            P3 c = plus(times(s.tint, 0.75), p3(0.12, 0.11, 0.10));
+            out.glare = plus(out.glare, times(c, b.all));
+            // In place of the weakest there is, if this is stronger.
+            usize w = 0;
+            foreach (i in 1..LIGHTS) { if (best[i] < best[w]) { w = i; } }
+            if (b.all > best[w])
+            {
+                best[w] = b.all;
+                array<f64, 4> at = [s.place.x, s.place.y, s.place.z, s.size];
+                array<f64, 4> of = [c.x * b.all, c.y * b.all, c.z * b.all, b.flash];
+                foreach (k in 0..4: usize)
+                {
+                    out.at[w * 4 + k] = to_float<f32>(at[k]);
+                    out.of[w * 4 + k] = to_float<f32>(of[k]);
+                }
+            }
+        }
+        f64 m = smoke(&*s, age);
+        if (m > 0.0)
+        {
+            usize w = 0;
+            foreach (i in 1..PUFFS) { if (thick[i] < thick[w]) { w = i; } }
+            if (m > thick[w])
+            {
+                thick[w] = m;
+                array<f64, 4> puff = [s.place.x + age * 3.4, s.place.y - age * 0.8, s.size * (0.75 + age * 0.045), m];
+                foreach (k in 0..4: usize) { out.puffs[w * 4 + k] = to_float<f32>(puff[k]); }
+            }
+        }
+    }
+    out
+}
+
+// The picture at time `t` drawn into `target` (0 is the window); gives
+// how many corners the shells took.
+fn Gpu::paint(ref<Gpu, shared> g, ref<Plates, shared> p, slice<Shell, shared> shells, u32 target, f64 t, f64 fade, i32 share) : i32
+{
+    Camera c = Camera::at(t, to_float<f64>(p.out_w) / to_float<f64>(p.out_h));
+    Lit l = lit(shells, t);
+    unsafe
+    {
+        glDisable(GL_BLEND);
+        glBindVertexArray(g.nothing);
+    }
+    onto(p.haze_to, p.w / 4, p.h / 4);
+    ready(g.haze, &c, t, p.h);
+    give_list(g.haze, "light_at", &l.at);
+    give_list(g.haze, "light_of", &l.of);
+    give_list(g.haze, "puff_at", &l.puffs);
+    draw(GL_TRIANGLES, 3);
+
+    onto(p.scene_to, p.w, p.h);
+    ready(g.sky, &c, t, p.h);
+    // Many at once dazzle: the town is lit less by each.
+    f64 less = 1.0 / (1.0 + 0.10 * (l.glare.x + l.glare.y + l.glare.z));
+    give(g.sky, "glare", l.glare.x * less, l.glare.y * less, l.glare.z * less, 0.0);
+    give_unit(g.sky, "haze", 0);
+    bind(0, p.haze);
+    draw(GL_TRIANGLES, 3);
+
+    // The shells only add light.
+    unsafe
+    {
+        glEnable(GL_BLEND);
+        glEnable(GL_LINE_SMOOTH);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    }
+    bind(0, g.shape_at);
+    i32 corners = 0;
+    foreach (kind in 0..2)
+    {
+        u32 use = if (kind == 0) { g.trail } else { g.star };
+        ready(use, &c, t, p.h);
+        give_unit(use, "shape_at", 0);
+        foreach (s in shells)
+        {
+            if (t >= s.at && t < Shell::ends(&*s)) { corners += Shell::draw(&*s, use, t, kind == 0, share); }
+            if (kind == 0 && s.rise > 0.0 && t >= s.at - s.rise && t < s.at + 0.5) { corners += Shell::draw_rise(&*s, use, t); }
+        }
+    }
+    unsafe { glDisable(GL_BLEND); }
+
+    // The glow, a quarter the size, and the wide glow, a sixteenth.
+    i32 qw = p.w / 4;
+    i32 qh = p.h / 4;
+    i32 ew = p.w / 16;
+    i32 eh = p.h / 16;
+    f64 qx = 1.0 / to_float<f64>(qw);
+    f64 qy = 1.0 / to_float<f64>(qh);
+    f64 ex = 1.0 / to_float<f64>(ew);
+    f64 ey = 1.0 / to_float<f64>(eh);
+    Gpu::pass(g, g.shrink, p.scene, p.glow_to[0], qw, qh, qx * 0.25, qy * 0.25, 0.02);
+    Gpu::pass(g, g.blur, p.glow[0], p.glow_to[1], qw, qh, qx, 0.0, 0.0);
+    Gpu::pass(g, g.blur, p.glow[1], p.glow_to[0], qw, qh, 0.0, qy, 0.0);
+    Gpu::pass(g, g.shrink, p.glow[0], p.wide_to[0], ew, eh, qx, qy, 0.0);
+    Gpu::pass(g, g.blur, p.wide[0], p.wide_to[1], ew, eh, ex, 0.0, 0.0);
+    Gpu::pass(g, g.blur, p.wide[1], p.wide_to[0], ew, eh, 0.0, ey, 0.0);
+
+    onto(target, p.out_w, p.out_h);
+    ready(g.finish, &c, t, p.h);
+    give(g.finish, "fade", fade, 0.0, 0.0, 0.0);
+    give_unit(g.finish, "scene", 0);
+    give_unit(g.finish, "glow", 1);
+    give_unit(g.finish, "wide_glow", 2);
+    bind(2, p.wide[0]);
+    bind(1, p.glow[0]);
+    bind(0, p.scene);
+    draw(GL_TRIANGLES, 3);
+    corners
+}
+
+// Waits until the card has done all it was asked, asleep: OpenGL's own
+// call for this keeps a processor spinning with some drivers.
+fn settle()
+{
+    unsafe
+    {
+        rawptr<u8> fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (is_null(fence)) { return; }
+        while (glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0) == GL_TIMEOUT_EXPIRED) { sleep_ms(1); }
+        glDeleteSync(fence);
+    }
+}
+
+// A picture fetched back from `target`, w by h, top row first, a pixel
+// as 0xFFRRGGBB.
+fn fetch(u32 target, usize w, usize h) : Vec<u32>
+{
+    Vec<u8> bytes = Vec::filled(w * h * 4, 0: u8);
+    unsafe
+    {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, target);
+        glReadPixels(0, 0, narrow<i32>(w), narrow<i32>(h), GL_RGBA, GL_UNSIGNED_BYTE, rawptr_of(&mut bytes[0]));
+    }
+    Vec<u32> px = Vec::filled(w * h, 0: u32);
+    slice<u8, shared> from = &bytes;
+    slice<u32, exclusive> to = &mut px;
+    foreach (y in 0..h)
+    {
+        // The card's first row is the bottom one.
+        usize row = (h - 1 - y) * w * 4;
+        foreach (x in 0..w)
+        {
+            usize at = row + x * 4;
+            to[y * w + x] = 0xFF000000 | (widen<u32>(from[at]) << 16) | (widen<u32>(from[at + 1]) << 8) | widen<u32>(from[at + 2]);
+        }
+    }
+    px
+}
+
+// A picture as a binary PPM file: a short text header, then red, green
+// and blue for each pixel.
+fn ppm(slice<u32, shared> px, usize w) : Vec<u8>
+{
+    String head = String::new();
+    String::appendf(&mut head, "P6\n%d %d\n255\n", w, slice_len(px) / w);
+    Vec<u8> out = Vec::from_slice(StringView::as_bytes(&head));
+    foreach (p in px)
+    {
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 16));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p >> 8));
+        Vec::push(&mut out, narrow_wrapping<u8>(*p));
+    }
+    out
+}
+
+fn save(StringView path, slice<u32, shared> px, usize w) : Result<void, FileError>
+{
+    File f = File::create(path)?;
+    File::write(&mut f, &ppm(px, w))?;
+    File::close(f)
+}
+
+// ------------------------------------------------------------- the program
+
+enum Input
+{
+    Leave,
+    Key(i32),
+    Moved,
+    Click { i32 x; i32 y; },
+    Other,
+}
+
+// What an SDL_Event's bytes say: its kind in the first four; for a key,
+// whether it is only being held down at byte 13 and its code at byte 20;
+// for a button of the mouse, where it was at bytes 20 and 24.
+fn decode(slice<u8, shared> e) : Input
+{
+    u32 kind = read_le<u32>(e, 0);
+    if (kind == SDL_QUIT) { return Input::Leave; }
+    if (kind == SDL_KEYDOWN && e[13] == 0) { return Input::Key(read_le<i32>(e, 20)); }
+    if (kind == SDL_MOUSEMOTION) { return Input::Moved; }
+    if (kind == SDL_MOUSEBUTTONDOWN) { return Input::Click { .x = read_le<i32>(e, 20), .y = read_le<i32>(e, 24) }; }
+    Input::Other
+}
+
+fn next_input() : Option<Input>
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    i32 got = 0;
+    unsafe
+    {
+        got = SDL_PollEvent(reinterpret_ptr<u8>(rawptr_of(&mut e)));
+    }
+    if (got == 0) { return None; }
+    Some(decode(&e))
+}
+
+fn arg_number(usize i, f64 otherwise) : f64
+{
+    if (i < arg_count())
+    {
+        if (Ok(text) = arg(i))
+        {
+            if (Ok(n) = StringView::parse<f64>(&text)) { return n; }
+        }
+    }
+    otherwise
+}
+
+// Leaves with a message if there is no window, no card, or a card that
+// cannot do this.
+fn need<T>(Result<T, String> r) : T
+{
+    match (r)
+    {
+        Ok(x) : x,
+        Err(e) : {
+            eprintf("fireworks: %s\n", &e);
+            exit(1)
+        },
+    }
+}
+
+// Whether the last pictures came too slowly, `ns` for `n` of them, for a
+// screen that shows sixty a second: more than a quarter late on average.
+fn too_slow(u64 ns, u64 n) : bool
+{
+    n > 0 && ns / n > 20800000
+}
+
+// The picture comes out of the dark at the start of a show and goes back
+// at its end; with the real midnight there is no end.
+fn curtain(f64 t, f64 since_start, bool real) : f64
+{
+    f64 open = clamp(since_start / 2.5, 0.0, 1.0);
+    if (real) { return open; }
+    min(open, min(clamp((t + BEFORE) / 2.5, 0.0, 1.0), clamp((AFTER - t) / 3.0, 0.0, 1.0)))
+}
+
+fn this_year() : u32
+{
+    next_new_year(unix_seconds()).year
+}
+
+// `./fireworks shot`: the show run without pictures to `t` seconds after
+// its start, and the picture then saved.
+fn shot(f64 t, StringView path, i32 w, i32 h)
+{
+    Card card = need(Card::open(true, false));
+    Gpu g = need(Gpu::new());
+    Plates p = need(Plates::new(w, h, quality(0)));
+    u32 done = new_texture(w, h, GL_RGBA8, false);
+    u32 done_to = need(new_target(done));
+    Sky sky = Sky::new(1, this_year(), false, 0.0 - BEFORE);
+    f64 now = Sky::step(&mut sky, t - BEFORE);
+    Gpu::paint(&g, &p, &sky.shells, done_to, now, 1.0, 100);
+    if (Err(e) = save(path, &fetch(done_to, narrow<usize>(w), narrow<usize>(h)), narrow<usize>(w)))
+    {
+        eprintf("fireworks: %s: %s\n", path, FileError::text(&e));
+        exit(1);
+    }
+}
+
+// `./fireworks film SECONDS`: the show from its beginning, sixty pictures to
+// the second however long each takes to draw, for a program that makes
+// video of them. They go to standard output, 1920 by 1080, four bytes to
+// a pixel, red first, the bottom row first; film.sh says the rest.
+fn film(f64 seconds)
+{
+    if (terminal())
+    {
+        eprintf("fireworks: film writes pictures for another program to read: see film.sh\n");
+        exit(1);
+    }
+    Card card = need(Card::open(true, false));
+    Gpu g = need(Gpu::new());
+    Sky sky = Sky::new(1, this_year(), false, 0.0 - BEFORE);
+    Plates p = need(Plates::new(1920, 1080, quality(0)));
+    u32 done = new_texture(1920, 1080, GL_RGBA8, false);
+    u32 done_to = need(new_target(done));
+    usize size = 1920 * 1080 * 4;
+    Vec<u8> bytes = Vec::filled(size, 0: u8);
+    foreach (n in 0..to_int<usize>(floor(seconds * 60.0)))
+    {
+        f64 t = to_float<f64>(n) / 60.0;
+        f64 now = Sky::step(&mut sky, t - BEFORE);
+        Gpu::paint(&g, &p, &sky.shells, done_to, now, curtain(now, t, false), 100);
+        unsafe
+        {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, done_to);
+            glReadPixels(0, 0, 1920, 1080, GL_RGBA, GL_UNSIGNED_BYTE, rawptr_of(&mut bytes[0]));
+        }
+        usize sent = 0;
+        while (sent < size)
+        {
+            isize wrote = 0;
+            unsafe { wrote = stdout_write(rawptr_of(&bytes[sent]), size - sent); }
+            if (wrote <= 0)
+            {
+                eprintf("fireworks: the pictures are no longer being read\n");
+                exit(1);
+            }
+            sent += narrow<usize>(wrote);
+        }
+    }
+}
+
+// Whether standard output is a terminal, which pictures would only upset.
+fn terminal() : bool
+{
+    i32 yes = 0;
+    unsafe { yes = isatty(1); }
+    yes != 0
+}
+
+fn brightness(u32 p) : u32
+{
+    ((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255)
+}
+
+// `./fireworks check`: the card asked for pictures nobody sees. Whether
+// the places of a sign light up where the camera's sums in CobaltC say
+// and nowhere else, whether the water gives light back, and how long the
+// busiest moments of the show take at each quality.
+fn check() : bool
+{
+    Card card = need(Card::open(true, false));
+    Gpu g = need(Gpu::new());
+    settle();
+    printf("card: %s\n", &card_name());
+    bool good = true;
+    i32 w = 1920;
+    i32 h = 1080;
+    u32 done = new_texture(w, h, GL_RGBA8, false);
+    u32 done_to = need(new_target(done));
+
+    // One sign alone, held in the sky: the figure 7, a second old.
+    {
+        Plates p = need(Plates::new(w, h, quality(0)));
+        Vec<Shell> none = Vec::new();
+        Gpu::paint(&g, &p, &none, done_to, 31.0, 1.0, 100);
+        Vec<u32> dark = fetch(done_to, 1920, 1080);
+        Vec<Shell> one = Vec::new();
+        Vec::push(&mut one, sign(30.0, 7, 0.0, 185.0, 62.0, 6.0, p3(1.0, 0.7, 0.3), 420));
+        Gpu::paint(&g, &p, &one, done_to, 31.0, 1.0, 100);
+        Vec<u32> shown = fetch(done_to, 1920, 1080);
+        Camera c = Camera::at(31.0, 1920.0 / 1080.0);
+        Vec<f64> places = spread(&sign_lines(7), 0.0);
+        usize right = 0;
+        foreach (k in 0..SPOTS)
+        {
+            // By a second the stars have flown all but e to the -5 of the way.
+            f64 far = 62.0 * (1.0 - exp(-5.0));
+            P3 s = Camera::see(&c, p3(places[k * 2] * far, 185.0 + places[k * 2 + 1] * far, 0.0 - AWAY), 1920.0, 1080.0);
+            usize at = to_int<usize>(s.y) * 1920 + to_int<usize>(s.x);
+            if (brightness(shown[at]) > brightness(dark[at]) + 150) { right += 1; }
+        }
+        P3 corner_a = Camera::see(&c, p3(-75.0, 260.0, 0.0 - AWAY), 1920.0, 1080.0);
+        P3 corner_b = Camera::see(&c, p3(75.0, 110.0, 0.0 - AWAY), 1920.0, 1080.0);
+        usize stray = 0;
+        u64 water_dark = 0;
+        u64 water_lit = 0;
+        foreach (y in 0..1080: usize)
+        {
+            foreach (x in 0..1920: usize)
+            {
+                u32 a = brightness(dark[y * 1920 + x]);
+                u32 b = brightness(shown[y * 1920 + x]);
+                bool inside = to_float<f64>(x) > corner_a.x && to_float<f64>(x) < corner_b.x && to_float<f64>(y) > corner_a.y && to_float<f64>(y) < corner_b.y;
+                if (!inside && y < 700 && b > a + 150) { stray += 1; }
+                if (y > 860)
+                {
+                    water_dark += widen<u64>(a);
+                    water_lit += widen<u64>(b);
+                }
+            }
+        }
+        printf("a sign: %d of its %d places alight, %d bright pixels astray; the water %.2f times as bright under it\n", right, SPOTS, stray,
+               to_float<f64>(water_lit) / to_float<f64>(water_dark));
+        if (right < SPOTS * 95 / 100 || stray > 0 || water_lit <= water_dark + water_dark / 50) { good = false; }
+        Plates::free(p);
+    }
+
+    // The busiest second of the show by its corners, then its pictures timed.
+    f64 busiest = 0.0;
+    i32 most = 0;
+    Sky sky = Sky::new(1, 2027, false, 0.0 - BEFORE);
+    Sky::step(&mut sky, 0.0 - BEFORE);
+    foreach (k in 0..179)
+    {
+        f64 t = to_float<f64>(k) - BEFORE;
+        i32 corners = 0;
+        foreach (s in &sky.shells) { if (t >= s.at && t < Shell::ends(&*s)) { corners += s.stars * (s.pieces * 2 + 1); } }
+        if (corners > most)
+        {
+            most = corners;
+            busiest = t;
+        }
+    }
+    printf("the busiest second is %.0f after midnight, with %d corners\n", busiest, most);
+    foreach (i in 0..QUALITIES)
+    {
+        Quality q = quality(i);
+        Plates p = need(Plates::new(w, h, q));
+        printf("%3d%% of the size, %3d%% of the stars:", q.size, q.stars);
+        array<f64, 4> moments = [-60.0, 1.5, 60.0, busiest];
+        array<str, 4> names = ["opening", "midnight", "gold", "busiest"];
+        foreach (k in 0..4: usize)
+        {
+            Gpu::paint(&g, &p, &sky.shells, done_to, moments[k], 1.0, q.stars);
+            settle();
+            u64 began = monotonic_ns();
+            foreach (n in 0..30) { Gpu::paint(&g, &p, &sky.shells, done_to, moments[k] + to_float<f64>(n) / 60.0, 1.0, q.stars); }
+            settle();
+            printf("  %s %.1f ms", names[k], to_float<f64>(monotonic_ns() - began) / 3.0e7);
+        }
+        printf("\n");
+        Plates::free(p);
+    }
+    unsafe
+    {
+        u32 e = glGetError();
+        if (e != 0)
+        {
+            printf("the card reported error 0x%x\n", e);
+            good = false;
+        }
+    }
+    printf("%s\n", if (good) { "all agreed" } else { "SOMETHING DID NOT AGREE" });
+    good
+}
+
+// The size of what is drawn in the window.
+fn Card::size(ref<Card, shared> c) : array<i32, 2>
+{
+    i32 w = 0;
+    i32 h = 0;
+    unsafe { SDL_GL_GetDrawableSize(c.window, rawptr_of(&mut w), rawptr_of(&mut h)); }
+    [max(w, 16), max(h, 16)]
+}
+
+// The size the mouse is measured in.
+fn Card::span(ref<Card, shared> c) : array<i32, 2>
+{
+    i32 w = 0;
+    i32 h = 0;
+    unsafe { SDL_GetWindowSize(c.window, rawptr_of(&mut w), rawptr_of(&mut h)); }
+    [max(w, 1), max(h, 1)]
+}
+
+// A shell of the watcher's own, to break at `at` soon after `t`.
+fn Sky::fire(ref<Sky, exclusive> s, f64 t, P3 at)
+{
+    f64 size = Dice::between(&mut s.dice, 55.0, 85.0);
+    Shell made = any(&mut s.dice, t + 1.15, clamp(at.x, -330.0, 330.0), clamp(at.y, 40.0, 330.0), size);
+    made.rise = 1.15;
+    Vec::push(&mut s.shells, made);
+}
+
+fn main()
+{
+    bool full = true;
+    bool real = false;
+    if (arg_count() > 0)
+    {
+        if (Ok(word) = arg(0))
+        {
+            if (word == "check")
+            {
+                if (!check()) { exit(1); }
+                return;
+            }
+            if (word == "shot" && arg_count() > 2)
+            {
+                if (Ok(path) = arg(2))
+                {
+                    shot(clamp(arg_number(1, 77.0), 0.0, 1000.0), &path, to_int<i32>(clamp(arg_number(3, 1920.0), 64.0, 4096.0)),
+                         to_int<i32>(clamp(arg_number(4, 1080.0), 64.0, 4096.0)));
+                }
+                return;
+            }
+            if (word == "film")
+            {
+                film(clamp(arg_number(1, 179.0), 1.0, 3600.0));
+                return;
+            }
+            if (word == "window") { full = false; }
+            else if (word == "midnight") { real = true; }
+            else
+            {
+                eprintf("usage: fireworks [window | midnight | check | shot SECONDS FILE.ppm [WIDTH HEIGHT] | film SECONDS]\n");
+                exit(1);
+            }
+        }
+    }
+
+    NewYear next = next_new_year(unix_seconds());
+    f64 t = 0.0 - BEFORE;
+    if (real)
+    {
+        t = to_float<f64>(unix_ms() - next.begins * 1000) / 1000.0;
+        i64 left = next.begins - unix_seconds();
+        printf("%d begins in %d days, %d hours, %d minutes\n", next.year, left / 86400, left / 3600 % 24, left / 60 % 60);
+    }
+
+    Card card = need(Card::open(false, full));
+    unsafe { SDL_ShowCursor(0); }
+    Gpu g = need(Gpu::new());
+    usize level = 0;
+    array<i32, 2> size = Card::size(&card);
+    Plates plates = need(Plates::new(size[0], size[1], quality(level)));
+    Sky sky = Sky::new(monotonic_ns() | 1, next.year, real, t);
+
+    f64 watched = 0.0;
+    f64 pointer = 0.0;          // seconds the pointer is still shown
+    bool paused = false;
+    bool leaving = false;
+    u64 last = monotonic_ns();
+    u64 slow_ns = 0;            // how long the last pictures took, and how many
+    u64 slow_n = 0;
+    u64 settling = 30;          // pictures not counted, after a change
+    while (!leaving)
+    {
+        while (Some(input) = next_input())
+        {
+            match (input)
+            {
+                Input::Leave : { leaving = true; },
+                Input::Key(key) : {
+                    if (key == KEY_ESC || key == KEY_Q) { leaving = true; }
+                    else if (key == KEY_P && !real) { paused = !paused; }
+                    else if (key == KEY_SPACE)
+                    {
+                        foreach (k in 0..5)
+                        {
+                            f64 x = (to_float<f64>(k) - 2.0) * 95.0 + Dice::between(&mut sky.dice, -25.0, 25.0);
+                            f64 y = Dice::between(&mut sky.dice, 125.0, 235.0);
+                            Sky::fire(&mut sky, t, p3(x, y, 0.0));
+                        }
+                    }
+                    else if (key == KEY_N && !real)
+                    {
+                        // From after midnight, by way of a new show.
+                        if (t > -12.0) { t = Sky::step(&mut sky, AFTER); }
+                        t = -12.0;
+                    }
+                    else if (key == KEY_F)
+                    {
+                        full = !full;
+                        unsafe { SDL_SetWindowFullscreen(card.window, if (full) { SDL_WINDOW_FULLSCREEN_DESKTOP } else { 0 }); }
+                    }
+                },
+                Input::Moved : { pointer = 2.0; },
+                Input::Click { x, y } : {
+                    array<i32, 2> span = Card::span(&card);
+                    Camera c = Camera::at(t, to_float<f64>(plates.out_w) / to_float<f64>(plates.out_h));
+                    Sky::fire(&mut sky, t, Camera::aim(&c, to_float<f64>(x) / to_float<f64>(span[0]), to_float<f64>(y) / to_float<f64>(span[1])));
+                    pointer = 2.0;
+                },
+                Input::Other : {},
+            }
+        }
+        u64 now = monotonic_ns();
+        u64 took = now - last;
+        last = now;
+        f64 seconds = min(to_float<f64>(took) / 1.0e9, 0.1);
+        watched += seconds;
+        pointer -= seconds;
+        unsafe { SDL_ShowCursor(if (pointer > 0.0) { 1 } else { 0 }); }
+        if (real) { t = to_float<f64>(unix_ms() - next.begins * 1000) / 1000.0; }
+        else if (!paused) { t += seconds; }
+        t = Sky::step(&mut sky, t);
+
+        // Ninety pictures at a time: if they came late, ask less.
+        if (settling > 0) { settling -= 1; }
+        else
+        {
+            slow_ns += took;
+            slow_n += 1;
+        }
+        bool again = false;
+        if (slow_n >= 90)
+        {
+            if (too_slow(slow_ns, slow_n) && level + 1 < QUALITIES)
+            {
+                level += 1;
+                again = true;
+            }
+            slow_ns = 0;
+            slow_n = 0;
+        }
+        array<i32, 2> is_now = Card::size(&card);
+        if (is_now[0] != plates.out_w || is_now[1] != plates.out_h) { again = true; }
+        if (again)
+        {
+            Plates::free(plates);
+            plates = need(Plates::new(is_now[0], is_now[1], quality(level)));
+            settling = 30;
+            slow_ns = 0;
+            slow_n = 0;
+        }
+
+        Gpu::paint(&g, &plates, &sky.shells, 0, t, curtain(t, watched, real), quality(level).stars);
+        unsafe { SDL_GL_SwapWindow(card.window); }
+    }
+    printf("%d by %d, at the end %d%% of the size and %d%% of the stars\n", plates.out_w, plates.out_h, quality(level).size, quality(level).stars);
+}
+
+// ------------------------------------------------------------------ tests
+
+unittest "the countdown is ten numbers, one to each second, and the year is written after midnight"
+{
+    Dice dice = Dice { .state = 7 };
+    Vec<Shell> all = programme(&mut dice, 2027);
+    foreach (k in 1..11: usize)
+    {
+        Vec<usize> seen = Vec::new();
+        foreach (s in &all) { if (s.kind == SIGN && s.at == 0.0 - to_float<f64>(k)) { Vec::push(&mut seen, to_int<usize>(s.seed)); } }
+        if (k == 10) { assert(Vec::len(&seen) == 2 && seen[0] == 1 && seen[1] == 0); } else { assert(Vec::len(&seen) == 1 && seen[0] == k); }
+    }
+    // The figures from left to right.
+    Vec<usize> figures = Vec::new();
+    f64 last = -1000.0;
+    while (Vec::len(&figures) < 4)
+    {
+        f64 next = 1000.0;
+        usize which = 0;
+        foreach (s in &all)
+        {
+            if (s.kind == SIGN && s.at > 0.0 && s.at < 6.0 && s.place.x > last && s.place.x < next)
+            {
+                next = s.place.x;
+                which = to_int<usize>(s.seed);
+            }
+        }
+        Vec::push(&mut figures, which);
+        last = next;
+    }
+    assert(figures[0] == 2 && figures[1] == 0 && figures[2] == 2 && figures[3] == 7);
+}
+
+unittest "no shell but the numbers bursts in the last seconds, every one is over the water, and all are out at the end"
+{
+    foreach (seed in 1..40: u64)
+    {
+        Dice dice = Dice { .state = seed * 7919 };
+        Vec<Shell> all = programme(&mut dice, 2027);
+        assert(Vec::len(&all) > 200 && Vec::len(&all) < 500, "%d shells", Vec::len(&all));
+        foreach (s in &all)
+        {
+            assert(s.at - s.rise > 0.0 - BEFORE && Shell::ends(&*s) < AFTER - 3.0, "from %f to %f", s.at, Shell::ends(&*s));
+            if (s.at > -11.0 && s.at < 0.0) { assert(s.kind == SIGN || s.kind == MINE); }
+            assert(abs(s.place.x) < 260.0 && s.place.y >= 3.0 && s.place.y < 260.0);
+            assert(abs(s.from.x) <= 200.0 && s.stars > 0 && s.pieces > 0);
+        }
+    }
+}
+
+unittest "the show starts again when it is over, and with the real midnight it goes on quietly"
+{
+    Sky s = Sky::new(5, 2027, false, 0.0 - BEFORE);
+    f64 t = Sky::step(&mut s, 0.0 - BEFORE);
+    assert(t == 0.0 - BEFORE && Vec::len(&s.shells) > 200);
+    t = Sky::step(&mut s, 50.0);
+    assert(t == 50.0 && Vec::len(&s.shells) < 250);
+    t = Sky::step(&mut s, AFTER + 0.01);
+    assert(abs(t + BEFORE - 0.01) < 1.0e-9 && Vec::len(&s.shells) > 200);
+    foreach (x in &s.shells) { assert(x.at > t); }
+
+    // Nine days before: a few shells at a time, until the show comes.
+    Sky r = Sky::new(5, 2027, true, -800000.0);
+    f64 at = -800000.0;
+    foreach (k in 0..600)
+    {
+        at = Sky::step(&mut r, -800000.0 + to_float<f64>(k));
+        assert(Vec::len(&r.shells) < 60 && r.filled > at);
+        foreach (x in &r.shells) { assert(x.kind != SIGN); }
+    }
+    Sky q = Sky::new(5, 2027, true, -200.0);
+    usize signs_seen = 0;
+    foreach (k in 0..600)
+    {
+        at = Sky::step(&mut q, -200.0 + to_float<f64>(k));
+        assert(at == -200.0 + to_float<f64>(k));
+        if (at == -6.0) { foreach (x in &q.shells) { if (x.kind == SIGN && x.at == -5.0) { signs_seen += 1; } } }
+        if (at > AFTER + 60.0) { foreach (x in &q.shells) { assert(x.kind != SIGN); } }
+    }
+    assert(signs_seen == 1);
+}
+
+unittest "the new year begins at a midnight, less than 366 days on"
+{
+    foreach (now in [1767225599: i64, 1767225600, 1782871200, 1797933058, 1830297600])
+    {
+        NewYear next = next_new_year(now);
+        assert(next.begins > now - 1 && next.begins - now <= 366 * 86400);
+        // The moment before it is in the year before.
+        NewYear before = next_new_year(next.begins - 1);
+        NewYear after = next_new_year(next.begins);
+        assert(before.begins == next.begins && before.year == next.year && after.year == next.year + 1);
+        // Every zone is a whole number of quarter hours from Greenwich.
+        assert(next.begins % 900 == 0);
+    }
+}
+
+unittest "the clock's hands meet at midnight and stand at a quarter to three when it is"
+{
+    Hands h = hands(0.0);
+    assert(h.hour == 0.0 && h.minute == 0.0);
+    h = hands(-60.0);
+    assert(abs(h.minute - 2.0 * PI * 59.0 / 60.0) < 1.0e-9 && h.hour > 2.0 * PI * 0.99);
+    h = hands(2.75 * 3600.0);
+    assert(abs(h.hour - 2.0 * PI * 2.75 / 12.0) < 1.0e-9 && abs(h.minute - 1.5 * PI) < 1.0e-9);
+}
+
+unittest "a sign's places lie evenly along its lines and fill its size"
+{
+    foreach (which in 0..SIGNS)
+    {
+        Vec<array<f64, 4>> lines = sign_lines(which);
+        assert(Vec::len(&lines) > 2);
+        Vec<f64> p = spread(&lines, if (which == GREETING) { 1.0 } else { 0.0 });
+        assert(Vec::len(&p) == SPOTS * 2);
+        f64 wide = 0.0;
+        f64 tall = 0.0;
+        usize gaps = 0;
+        f64 usual = sqrt((p[2] - p[0]) * (p[2] - p[0]) + (p[3] - p[1]) * (p[3] - p[1]));
+        foreach (k in 0..SPOTS)
+        {
+            wide = max(wide, abs(p[k * 2]));
+            tall = max(tall, abs(p[k * 2 + 1]));
+            if (k > 0)
+            {
+                f64 dx = p[k * 2] - p[k * 2 - 2];
+                f64 dy = p[k * 2 + 1] - p[k * 2 - 1];
+                if (sqrt(dx * dx + dy * dy) > usual * 1.01) { gaps += 1; }
+            }
+        }
+        assert(gaps < 40, "sign %d: %d gaps", which, gaps);
+        f64 across = if (which == GREETING) { wide } else { tall };
+        assert(across > 0.97 && across <= 1.0 + 1.0e-9, "sign %d reaches %f", which, across);
+    }
+}
+
+unittest "a click is aimed where the camera sees it, and all the show is in the picture"
+{
+    foreach (n in 0..300)
+    {
+        f64 t = -75.0 + to_float<f64>(n) * 0.6;
+        foreach (shape in [16.0 / 9.0, 2.4, 4.0 / 3.0, 1.0])
+        {
+            Camera c = Camera::at(t, shape);
+            f64 w = 1000.0 * shape;
+            P3 p = Camera::aim(&c, 0.3, 0.2);
+            assert(abs(p.z + AWAY) < 1.0e-6);
+            P3 s = Camera::see(&c, p, w, 1000.0);
+            assert(abs(s.x - 0.3 * w) < 1.0e-6 && abs(s.y - 200.0) < 1.0e-6);
+            assert(abs(dot(c.right, c.up)) < 1.0e-9 && abs(dot(c.up, c.ahead)) < 1.0e-9 && c.up.y > 0.9);
+            // The greeting from end to end, the highest sign, and the barges.
+            foreach (x in [-235.0, 235.0])
+            {
+                P3 e = Camera::see(&c, p3(x, 251.0, 0.0 - AWAY), w, 1000.0);
+                P3 b = Camera::see(&c, p3(x * 0.9, 0.0, 0.0 - AWAY), w, 1000.0);
+                assert(e.x > 0.0 && e.x < w && e.y > 0.0, "at %f, shape %f: %f %f", t, shape, e.x, e.y);
+                assert(b.x > 0.0 && b.x < w && b.y < 950.0);
+            }
+        }
+    }
+}
+
+unittest "the strongest lights are the ones kept"
+{
+    Dice dice = Dice { .state = 3 };
+    Vec<Shell> all = Vec::new();
+    foreach (k in 0..40)
+    {
+        Shell s = shell(&mut dice, BALL, 0.0, to_float<f64>(k), 150.0, 60.0);
+        s.power = 0.01 * to_float<f64>(k * 17 % 40 + 1);
+        Vec::push(&mut all, s);
+    }
+    Lit l = lit(&all, 0.5);
+    foreach (i in 0..LIGHTS)
+    {
+        i32 k = to_int<i32>(to_float<f64>(l.at[i * 4]));
+        assert(k * 17 % 40 >= 28);
+        foreach (j in 0..i) { assert(l.at[j * 4] != l.at[i * 4]); }
+    }
+    Lit none = lit(&all, 100.0);
+    foreach (i in 0..LIGHTS) { assert(none.of[i * 4] == 0.0 && none.at[i * 4 + 3] == 1.0); }
+}
+
+unittest "a key counts once however long it is held, and a click says where"
+{
+    array<u8, EVENT_BYTES> e = [0; EVENT_BYTES];
+    e[1] = 3;
+    e[20] = 32;
+    if (Input::Key(k) = decode(&e)) { assert(k == KEY_SPACE); } else { assert(false); }
+    e[13] = 1;
+    if (Input::Key(k) = decode(&e)) { assert(false); }
+    e[0] = 1;
+    e[1] = 4;
+    e[21] = 1;
+    e[24] = 7;
+    if (Input::Click { x, y } = decode(&e)) { assert(x == 288 && y == 7); } else { assert(false); }
+}
+
+unittest "the qualities ask less and less, and the curtain opens and closes"
+{
+    foreach (i in 1..QUALITIES) { assert(quality(i).size < quality(i - 1).size && quality(i).stars < quality(i - 1).stars); }
+    assert(!too_slow(16666667 * 90, 90) && too_slow(33333333 * 90, 90) && !too_slow(0, 0));
+    assert(curtain(0.0, 60.0, false) == 1.0 && curtain(AFTER, 60.0, false) == 0.0 && curtain(0.0 - BEFORE, 60.0, false) == 0.0);
+    assert(curtain(AFTER, 60.0, true) == 1.0 && curtain(-9000.0, 0.0, true) == 0.0);
+}
+
+unittest "every shader begins with its version and ends whole"
+{
+    Vec<String> all = shaders();
+    assert(Vec::len(&all) == 9);
+    foreach (s in &all) { assert(StringView::starts_with(s, "#version 330 core\n") && StringView::ends_with(s, "}\n") && !StringView::contains(s, "#common")); }
+}
